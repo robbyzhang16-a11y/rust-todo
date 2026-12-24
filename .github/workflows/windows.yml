@@ -1,0 +1,75 @@
+name: Windows build and installer
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'installer/**'
+      - '.github/workflows/windows.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: windows-build
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo test --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Create per-user installer
+        shell: pwsh
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $nsis)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/rust-todo.exe).Path
+          $output = (Resolve-Path dist).Path
+          & $nsis "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path dist/RustTodo-Setup-x64.exe)) { throw "Installer missing" }
+      - name: Verify silent install and uninstall
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath (Resolve-Path dist/RustTodo-Setup-x64.exe) -ArgumentList '/S' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\RustTodo'
+          if (!(Test-Path "$dir\rust-todo.exe")) { throw "Installed application missing" }
+          if ((Get-FileHash "$dir\rust-todo.exe").Hash -ne (Get-FileHash target/x86_64-pc-windows-msvc/release/rust-todo.exe).Hash) { throw "Installed binary hash differs" }
+          $p = Start-Process -FilePath "$dir\Uninstall.exe" -ArgumentList '/S' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Uninstall failed" }
+          Start-Sleep -Seconds 2
+          if (Test-Path "$dir\rust-todo.exe") { throw "Uninstall did not remove app" }
+          (Get-FileHash dist/RustTodo-Setup-x64.exe -Algorithm SHA256).Hash.ToLower() + '  RustTodo-Setup-x64.exe' | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustTodo-Windows-x64
+          path: dist/*
+      - name: Publish initial release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v1.0.0 --repo "$env:GITHUB_REPOSITORY" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "v1.0.0 already exists; preserving published installer"
+            exit 0
+          }
+          gh release create v1.0.0 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.0.0' --notes 'Windows x64 installer. Local task storage. No cloud account required.'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
