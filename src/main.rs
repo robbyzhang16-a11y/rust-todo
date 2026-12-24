@@ -96,7 +96,7 @@ impl TodoApp {
     // Keep the text and calendar position still being edited. Persist normalized values,
     // update ID/timestamps, and make the raw editor text the clean baseline so no repeat write.
     let mut saved=Draft::new(self.db.tasks.iter().find(|t|t.id==id).expect("saved task").clone());
-    saved.task.title=d.task.title;saved.original=saved.task.clone();
+    saved.task.title=d.task.title;saved.task.assignee=d.task.assignee;saved.original=saved.task.clone();
     saved.due=d.due;saved.original_due=saved.due.clone();saved.calendar_month=d.calendar_month;
     self.draft=Some(saved);self.okay("本地存储 · 已自动保存");true
  }
@@ -136,7 +136,10 @@ impl TodoApp {
       egui::ScrollArea::vertical().id_salt("detail-body").auto_shrink([false,false]).max_height(body_height).show(ui,|ui|{
         ui.add_space(10.);
         ui.add(TextEdit::singleline(&mut d.task.title).desired_width(f32::INFINITY).font(heading(23.)).margin(egui::Margin::ZERO).frame(false).hint_text("未命名任务"));
-        ui.add_space(15.);
+        ui.add_space(10.);
+        label(ui,"负责人");ui.add_space(3.);
+        ui.add(TextEdit::singleline(&mut d.task.assignee).desired_width(f32::INFINITY).hint_text("填写负责人（可选）").margin(egui::Margin::symmetric(8,6)));
+        ui.add_space(12.);
         label(ui,"状态");ui.add_space(3.);
         ui.horizontal(|ui|{
           ui.spacing_mut().item_spacing.x=6.;
@@ -214,7 +217,7 @@ impl TodoApp {
         ui.horizontal(|ui|{ui.with_layout(Layout::right_to_left(Align::Center),|ui|{search_field(ui,&mut self.search);});});
       }
       ui.add_space(21.);
-      let q=self.search.trim().to_lowercase();let mut rows:Vec<Task>=self.db.tasks.iter().filter(|t|self.view.matches(t,now)&&self.status_filter.matches(t.status)&&self.priority_filter.is_none_or(|p|t.priority==p)&&(q.is_empty()||t.title.to_lowercase().contains(&q)||t.description.to_lowercase().contains(&q))).cloned().collect();
+      let q=self.search.trim().to_lowercase();let mut rows:Vec<Task>=self.db.tasks.iter().filter(|t|self.view.matches(t,now)&&self.status_filter.matches(t.status)&&self.priority_filter.is_none_or(|p|t.priority==p)&&search_matches(t,&q)).cloned().collect();
       rows.sort_by(|a,b|{let done=(a.status==Status::Done).cmp(&(b.status==Status::Done));if done!=std::cmp::Ordering::Equal {return done}match self.sort{Sort::Due=>a.due.as_deref().unwrap_or("9999").cmp(b.due.as_deref().unwrap_or("9999")).then(a.priority.cmp(&b.priority)),Sort::Priority=>a.priority.cmp(&b.priority).then(a.due.as_deref().unwrap_or("9999").cmp(b.due.as_deref().unwrap_or("9999"))),Sort::Newest=>b.created_at.cmp(&a.created_at)}.then(a.id.cmp(&b.id))});
       ui.horizontal(|ui|{
         row_text(ui,"任务列表",77.,32.,heading(18.),TEXT);
@@ -236,7 +239,7 @@ impl TodoApp {
       ui.separator();
       let w=ui.available_width();let widths=columns(w);
       let (r,_)=ui.allocate_exact_size(Vec2::new(w,31.),Sense::hover());let p=ui.painter();p.line_segment([r.left_bottom(),r.right_bottom()],Stroke::new(1_f32,LINE));
-      for (offset,label) in [(32.,"任务名称"),(widths.0,"状态"),(widths.1,"优先级"),(widths.2,"截止时间")]{p.text(r.left_center()+Vec2::new(offset,0.),Align2::LEFT_CENTER,label,FontId::proportional(12.),MUTED);}
+      for (offset,label) in [(32.,"任务名称"),(widths.0,"负责人"),(widths.1,"状态"),(widths.2,"优先级"),(widths.3,"截止时间")]{p.text(r.left_center()+Vec2::new(offset,0.),Align2::LEFT_CENTER,label,FontId::proportional(12.),MUTED);}
       let mut selected=None;let mut toggle=None;
       egui::ScrollArea::vertical().id_salt("tasks").auto_shrink([false,true]).max_height((ui.available_height()-62.).max(100.)).show(ui,|ui|{
         ui.spacing_mut().item_spacing.y=0.;
@@ -245,7 +248,7 @@ impl TodoApp {
           ui.add_space(5.);if self.db.tasks.is_empty(){ui.label(RichText::new("创建一个任务，记录今天要做的事。").size(13.).color(MUTED));}
         });}
         for task in &rows{
-          let width=ui.available_width();let cols=columns(width);let (r,response)=ui.allocate_exact_size(Vec2::new(width,52.),Sense::click());let active=self.draft.as_ref().is_some_and(|d|d.task.id==task.id);
+          let width=ui.available_width();let cols=widths;let (r,response)=ui.allocate_exact_size(Vec2::new(width,52.),Sense::click());let active=self.draft.as_ref().is_some_and(|d|d.task.id==task.id);
           let p=ui.painter();if active||response.hovered(){p.rect_filled(r,5.,if active{SELECT_ROW}else{HOVER});}if active{p.rect_filled(Rect::from_min_size(r.min+Vec2::new(0.,6.),Vec2::new(3.,r.height()-12.)),1.,BLUE);}
           
           let cx=r.left_center()+Vec2::new(16.,0.);let checkbox=Rect::from_center_size(cx,Vec2::splat(14.));
@@ -254,12 +257,16 @@ impl TodoApp {
           let title_rect=Rect::from_min_max(r.min+Vec2::new(32.,0.),egui::pos2(r.left()+cols.0-8.,r.bottom()));
           let tp=p.with_clip_rect(title_rect);
           tp.text(title_rect.left_center(),Align2::LEFT_CENTER,&task.title,if active{heading(14.)}else{FontId::proportional(14.)},if task.status==Status::Done{MUTED}else{TEXT});
-          let (fg,bg)=color(task.status);let badge=Rect::from_min_size(egui::pos2(r.left()+cols.0,r.center().y-12.),Vec2::new(if task.status==Status::Doing||task.status==Status::Done{75.}else{58.},24.));p.rect_filled(badge,4.,bg);p.text(badge.center(),Align2::CENTER_CENTER,task.status.label(),FontId::proportional(12.),fg);
-          let (fg,bg)=priority_color(task.priority);let tag=Rect::from_min_size(egui::pos2(r.left()+cols.1,r.center().y-12.),Vec2::new(38.,24.));p.rect_filled(tag,4.,bg);p.text(tag.center(),Align2::CENTER_CENTER,task.priority.label(),FontId::proportional(12.),fg);
-          p.text(r.left_center()+Vec2::new(cols.2,0.),Align2::LEFT_CENTER,display_due(task),FontId::proportional(12.),if task.overdue(now)||task.due_today(now){RED}else{MUTED});
+          let owner_rect=Rect::from_min_max(egui::pos2(r.left()+cols.0,r.top()),egui::pos2(r.left()+cols.1-8.,r.bottom()));
+          p.with_clip_rect(owner_rect).text(owner_rect.left_center(),Align2::LEFT_CENTER,
+            if task.assignee.is_empty(){"—"}else{&task.assignee},FontId::proportional(13.),if task.assignee.is_empty(){MUTED}else{TEXT});
+          let (fg,bg)=color(task.status);let badge=Rect::from_min_size(egui::pos2(r.left()+cols.1,r.center().y-12.),Vec2::new(if task.status==Status::Doing||task.status==Status::Done{75.}else{58.},24.));p.rect_filled(badge,4.,bg);p.text(badge.center(),Align2::CENTER_CENTER,task.status.label(),FontId::proportional(12.),fg);
+          let (fg,bg)=priority_color(task.priority);let tag=Rect::from_min_size(egui::pos2(r.left()+cols.2,r.center().y-12.),Vec2::new(38.,24.));p.rect_filled(tag,4.,bg);p.text(tag.center(),Align2::CENTER_CENTER,task.priority.label(),FontId::proportional(12.),fg);
+          let date_rect=Rect::from_min_max(egui::pos2(r.left()+cols.3,r.top()),r.max);
+          p.with_clip_rect(date_rect).text(date_rect.left_center(),Align2::LEFT_CENTER,display_due(task),FontId::proportional(12.),if task.overdue(now)||task.due_today(now){RED}else{MUTED});
           p.line_segment([r.left_bottom(),r.right_bottom()],Stroke::new(1_f32,LINE));
           if response.clicked(){if response.interact_pointer_pos().is_some_and(|pos|(pos-cx).length()<13.){toggle=Some(task.id)}else{selected=Some(task.id)}}
-          response.on_hover_text(&task.title);
+          response.on_hover_text(if task.assignee.is_empty(){task.title.clone()}else{format!("{}\n负责人：{}",task.title,task.assignee)});
         }
       });
       if let Some(id)=toggle{self.toggle(id)}else if let Some(id)=selected{self.open(id)}
@@ -291,7 +298,17 @@ fn detail_widths(window:f32)->(f32,f32,f32){
     let max=(window-560.).max(min);
     ((window*0.4).clamp(min,max),min,max)
 }
-fn columns(w:f32)->(f32,f32,f32){(w*0.51,w*0.66,w*0.78)}
+fn search_matches(task:&Task,query:&str)->bool{
+    query.is_empty()||task.title.to_lowercase().contains(query)||task.assignee.to_lowercase().contains(query)||task.description.to_lowercase().contains(query)
+}
+fn columns(w:f32)->(f32,f32,f32,f32){
+    // Right-aligned minimum column widths keep the extra field readable even at the narrowest split.
+    let due=w-(w*0.20).clamp(100.,160.);
+    let priority=due-(w*0.09).clamp(58.,96.);
+    let status=priority-(w*0.13).clamp(82.,120.);
+    let owner=status-(w*0.18).clamp(80.,180.);
+    (owner,status,priority,due)
+}
 fn search_field(ui:&mut egui::Ui,search:&mut String){
     let width=ui.available_width().min(266.).max(120.);
     let (r,_)=ui.allocate_exact_size(Vec2::new(width,32.),Sense::hover());
@@ -303,7 +320,7 @@ fn search_field(ui:&mut egui::Ui,search:&mut String){
     p.circle_stroke(c-Vec2::new(1.5,1.5),4.5,Stroke::new(1.25_f32,MUTED));
     p.line_segment([c+Vec2::new(2.,2.),c+Vec2::new(6.,6.)],Stroke::new(1.25_f32,MUTED));
     let edit_rect=Rect::from_min_max(r.min+Vec2::new(27.,1.),r.max-Vec2::new(8.,1.));
-    ui.put(edit_rect,TextEdit::singleline(search).frame(false).hint_text("搜索任务…")
+    ui.put(edit_rect,TextEdit::singleline(search).frame(false).hint_text("搜索任务或负责人…")
        .desired_width(edit_rect.width()).margin(egui::Margin::symmetric(0,5)));
 }
 fn status_controls(ui:&mut egui::Ui,filter:&mut StatusFilter)->Vec<Rect>{
@@ -484,8 +501,20 @@ impl eframe::App for TodoApp{
    if self.confirm_delete {egui::Window::new("确认删除").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.label("确定删除此任务？此操作不能撤销。");ui.horizontal(|ui|{if ui.button("取消").clicked(){self.confirm_delete=false}if ui.button(RichText::new("删除").color(RED)).clicked(){self.delete()}});});}
  }
 }
+fn show_startup_error(message:&str){
+ #[cfg(windows)]{
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW,MB_OK,MB_ICONINFORMATION};
+    let title:Vec<u16>="Rust Todo".encode_utf16().chain(Some(0)).collect();
+    let body:Vec<u16>=message.encode_utf16().chain(Some(0)).collect();
+    unsafe{MessageBoxW(std::ptr::null_mut(),body.as_ptr(),title.as_ptr(),MB_OK|MB_ICONINFORMATION);}
+ }
+ #[cfg(not(windows))] eprintln!("{message}");
+}
 fn main()->eframe::Result<()>{
  if updater::handle_command_line(){return Ok(())}
+ let _instance_lock=match lock_instance(&data_path()){
+    Ok(lock)=>lock,Err(error)=>{show_startup_error(&error);return Ok(())}
+ };
  let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/todo.png")).expect("embedded Todo icon");
  let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1360.,860.]).with_min_inner_size([995.,650.]).with_icon(icon),..Default::default()};
  eframe::run_native("Rust Todo",opts,Box::new(|cc|Ok(Box::new(TodoApp::new(cc)))))
@@ -542,7 +571,7 @@ mod visual_tests {
    let ctx=Context::default();
    configure(&ctx);
    let mut db=Database::default();
-   for status in Status::ALL { let mut t=Task::blank();t.title=format!("{}任务示例",status.label());t.description="**描述**".into();t.status=status;db.upsert(t).unwrap(); }
+   for status in Status::ALL { let mut t=Task::blank();t.title=format!("{}任务示例",status.label());t.assignee="张三".into();t.description="**描述**".into();t.status=status;db.upsert(t).unwrap(); }
    let draft=Some(Draft::new(db.tasks[2].clone()));
    let mut app=TodoApp{db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    for (size,dpi) in [(Vec2::new(995.,650.),1.0),(Vec2::new(1360.,860.),1.25),(Vec2::new(1360.,800.),1.5),(Vec2::new(1360.,860.),2.0)] {
@@ -560,6 +589,7 @@ mod visual_tests {
      }
      assert!(output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"任务列表")),"task list header must be visible at {size:?}");
      assert!(output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"待办任务示例")),"task rows must remain visible at {size:?}");
+     assert!(output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"负责人")),"assignee column must be visible at {size:?}");
      let primitives=ctx.tessellate(output.shapes,output.pixels_per_point);
      assert!(!primitives.is_empty());
      assert_eq!(app.db.tasks.len(),4);
@@ -585,7 +615,7 @@ mod screenshot_test {
        ("编写部署说明",Status::Todo,Priority::Low,None),
        ("提交代码审查",Status::Done,Priority::Medium,Some("2026-12-23")),
        ("确认版本发布",Status::Done,Priority::Low,Some("2026-12-22")),
-   ] {let mut t=Task::blank();t.title=title.into();t.status=status;t.priority=priority;t.due=due.map(str::to_owned);t.description="## 开发事项\n- [x] 定义消息读取接口\n- [ ] 完善认证及异常处理\n- [ ] 编写接口测试\n\n交付前验证接口和手机通知。".into();db.upsert(t).unwrap();}
+   ] {let mut t=Task::blank();t.title=title.into();t.assignee=if priority==Priority::High{"张三"}else{"李四"}.into();t.status=status;t.priority=priority;t.due=due.map(str::to_owned);t.description="## 开发事项\n- [x] 定义消息读取接口\n- [ ] 完善认证及异常处理\n- [ ] 编写接口测试\n\n交付前验证接口和手机通知。".into();db.upsert(t).unwrap();}
    let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    app.draft.as_mut().unwrap().task.description.clear();
    app.draft.as_mut().unwrap().original.description.clear();
@@ -676,6 +706,11 @@ mod picker_tests {
 #[cfg(test)]
 mod autosave_tests {
  use super::*;
+ #[test] fn assignee_participates_in_search(){
+   let mut task=Task::blank();task.title="接口".into();task.assignee="Alice 张三".into();task.description="说明".into();
+   assert!(search_matches(&task,"alice"));assert!(search_matches(&task,"张三"));assert!(search_matches(&task,"接口"));assert!(search_matches(&task,"说明"));assert!(!search_matches(&task,"李四"));
+ }
+
  fn app(path:PathBuf,db:Database)->TodoApp{
    TodoApp{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()}
  }
@@ -684,12 +719,12 @@ mod autosave_tests {
    let dir=tempfile::tempdir().unwrap();let path=dir.path().join("tasks.json");
    let mut a=app(path.clone(),Database::default());let ctx=Context::default();a.new_task();
    let now=Instant::now();a.auto_save_at(&ctx,now);assert!(!path.exists());
-   {let d=a.draft.as_mut().unwrap();d.task.title="  测试任务 ".into();d.task.description="**测试**".into();d.task.status=Status::Doing;d.task.priority=Priority::High;d.due="2026-12-24 9:30".into();}
+   {let d=a.draft.as_mut().unwrap();d.task.title="  测试任务 ".into();d.task.assignee="  张三 ".into();d.task.description="**测试**".into();d.task.status=Status::Doing;d.task.priority=Priority::High;d.due="2026-12-24 9:30".into();}
    a.auto_save_at(&ctx,now);a.auto_save_at(&ctx,now+Duration::from_millis(399));assert!(!path.exists());
    a.auto_save_at(&ctx,now+AUTO_SAVE_DELAY);
    let db=Database::load(&path).unwrap();assert_eq!(db.tasks.len(),1);
-   let t=&db.tasks[0];assert_eq!(t.title,"测试任务");assert_eq!(t.description,"**测试**");assert_eq!(t.status,Status::Doing);assert_eq!(t.priority,Priority::High);assert_eq!(t.due.as_deref(),Some("2026-12-24 09:30"));
-   let id=t.id;assert!(!a.draft.as_ref().unwrap().dirty());assert_eq!(a.draft.as_ref().unwrap().task.title,"  测试任务 ");assert_eq!(a.draft.as_ref().unwrap().due,"2026-12-24 9:30");
+   let t=&db.tasks[0];assert_eq!(t.title,"测试任务");assert_eq!(t.assignee,"张三");assert_eq!(t.description,"**测试**");assert_eq!(t.status,Status::Doing);assert_eq!(t.priority,Priority::High);assert_eq!(t.due.as_deref(),Some("2026-12-24 09:30"));
+   let id=t.id;assert!(!a.draft.as_ref().unwrap().dirty());assert_eq!(a.draft.as_ref().unwrap().task.title,"  测试任务 ");assert_eq!(a.draft.as_ref().unwrap().task.assignee,"  张三 ");assert_eq!(a.draft.as_ref().unwrap().due,"2026-12-24 9:30");
    a.auto_save_at(&ctx,now+Duration::from_secs(5));assert_eq!(Database::load(&path).unwrap().tasks[0].updated_at,t.updated_at);
    {let d=a.draft.as_mut().unwrap();d.task.status=Status::Done;d.due.clear();d.task.description.push_str(" 已完成");}
    let n=now+Duration::from_secs(6);a.auto_save_at(&ctx,n);a.auto_save_at(&ctx,n+AUTO_SAVE_DELAY);

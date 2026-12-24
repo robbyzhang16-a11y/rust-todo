@@ -31,12 +31,14 @@ impl Priority {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
-    pub id: u64, pub title: String, pub description: String,
+    pub id: u64, pub title: String,
+    #[serde(default)] pub assignee: String,
+    pub description: String,
     pub status: Status, pub priority: Priority, pub due: Option<String>,
     pub created_at: DateTime<Utc>, pub updated_at: DateTime<Utc>, pub completed_at: Option<DateTime<Utc>>,
 }
 impl Task {
-    pub fn blank()->Self { let now=Utc::now(); Self{id:0,title:String::new(),description:String::new(),status:Status::Todo,priority:Priority::Medium,due:None,created_at:now,updated_at:now,completed_at:None} }
+    pub fn blank()->Self { let now=Utc::now(); Self{id:0,title:String::new(),assignee:String::new(),description:String::new(),status:Status::Todo,priority:Priority::Medium,due:None,created_at:now,updated_at:now,completed_at:None} }
     pub fn set_status(&mut self,status:Status) {
         self.status=status; self.updated_at=Utc::now();
         if status==Status::Done { if self.completed_at.is_none(){self.completed_at=Some(self.updated_at)} } else { self.completed_at=None; }
@@ -86,6 +88,8 @@ impl Database {
     pub fn upsert(&mut self,mut task:Task)->Result<u64,String>{
         task.title=task.title.trim().to_owned(); if task.title.is_empty(){return Err("请填写任务名称".into())}
         if task.title.chars().count()>200 {return Err("任务名称不能超过 200 字".into())}
+        task.assignee=task.assignee.trim().to_owned();
+        if task.assignee.chars().count()>100{return Err("负责人不能超过 100 字".into());}
         if let Some(d)=&task.due{task.due=normalize_due(d)?;}
         let now=Utc::now();
         if task.id==0 { task.id=self.next_id; self.next_id=self.next_id.checked_add(1).ok_or("任务 ID 已达上限")?; task.created_at=now; }
@@ -94,6 +98,15 @@ impl Database {
         if let Some(t)=self.tasks.iter_mut().find(|t|t.id==id){*t=task} else {self.tasks.push(task)}
         Ok(id)
     }
+}
+/// Hold this handle for the entire GUI lifetime, before loading the database.
+pub fn lock_instance(data_file:&Path)->Result<fs::File,String>{
+    let parent=data_file.parent().ok_or("无效的存储目录")?;
+    fs::create_dir_all(parent).map_err(|e|format!("无法打开任务目录：{e}"))?;
+    let file=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(parent.join("tasks.lock")).map_err(|e|format!("无法打开任务数据锁：{e}"))?;
+    file.try_lock().map_err(|e|format!("Rust Todo 已在运行，或无法锁定任务数据。请关闭其他窗口后重试。\n{e}"))?;
+    Ok(file)
 }
 pub fn data_path()->PathBuf {
     let dir=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(||std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)).or_else(||std::env::var_os("HOME").map(|h|PathBuf::from(h).join(".local").join("share"))).unwrap_or_else(std::env::temp_dir);
@@ -107,4 +120,29 @@ mod tests {
  #[test] fn completion_and_overdue(){let now=Local.with_ymd_and_hms(2026,12,24,12,0,0).single().unwrap();let mut t=Task::blank();t.due=Some("2026-12-24".into());assert!(!t.overdue(now));assert!(t.due_today(now));t.due=Some("2026-12-24 09:00".into());assert!(t.overdue(now));t.set_status(Status::Done);assert!(!t.overdue(now));t.set_status(Status::Blocked);assert!(t.completed_at.is_none());}
  #[test] fn multi_status_filter(){let mut f=StatusFilter::default();assert!(!f.all());assert!(f.matches(Status::Todo)&&f.matches(Status::Doing)&&f.matches(Status::Blocked));assert!(!f.matches(Status::Done));f.set_all(false);assert!(!f.matches(Status::Todo));*f.selected_mut(Status::Doing)=true;*f.selected_mut(Status::Blocked)=true;assert!(f.matches(Status::Doing)&&f.matches(Status::Blocked));assert!(!f.matches(Status::Done));assert_eq!(f.label(),"进行中、阻塞");f.set_all(true);assert!(f.all());assert_eq!(f.label(),"全部状态");}
  #[test] fn corrupt_file_refused(){let d=tempfile::tempdir().unwrap();let p=d.path().join("tasks.json");fs::write(&p,"broken").unwrap();assert!(Database::load(&p).is_err());assert_eq!(fs::read_to_string(&p).unwrap(),"broken");}
+}
+
+
+#[cfg(test)]
+mod assignee_tests {
+ use super::*;
+ #[test] fn legacy_data_defaults_to_empty_assignee_and_roundtrips(){
+   let d=tempfile::tempdir().unwrap();let p=d.path().join("tasks.json");
+   let mut db=Database::default();let mut task=Task::blank();task.title="原有任务".into();task.description="原描述".into();let id=db.upsert(task).unwrap();
+   // A fixture in the old JSON format that never contained an assignee.
+   let mut json=serde_json::to_value(&db).unwrap();json["tasks"][0].as_object_mut().unwrap().remove("assignee");
+   fs::write(&p,serde_json::to_vec(&json).unwrap()).unwrap();
+   let mut loaded=Database::load(&p).unwrap();assert_eq!(loaded.tasks[0].assignee,"");assert_eq!(loaded.tasks[0].id,id);
+   let mut t=loaded.tasks[0].clone();t.assignee="  张三  ".into();loaded.upsert(t).unwrap();loaded.save(&p).unwrap();
+   let saved=Database::load(&p).unwrap();assert_eq!(saved.tasks[0].assignee,"张三");assert_eq!(saved.tasks[0].title,"原有任务");assert_eq!(saved.tasks[0].description,"原描述");
+ }
+ #[test] fn instance_lock_excludes_second_writer_and_releases(){
+   let d=tempfile::tempdir().unwrap();let p=d.path().join("tasks.json");
+   let lock=lock_instance(&p).unwrap();
+   assert!(lock_instance(&p).is_err(),"second writer must not load a stale task snapshot");
+   let mut db=Database::default();let mut t=Task::blank();t.title="保留此任务".into();t.assignee="李四".into();db.upsert(t).unwrap();db.save(&p).unwrap();
+   drop(lock);
+   let _next=lock_instance(&p).unwrap();
+   assert_eq!(Database::load(&p).unwrap().tasks[0].assignee,"李四");
+ }
 }
