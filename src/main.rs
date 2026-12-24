@@ -83,7 +83,7 @@ impl TodoApp {
     egui::SidePanel::right("details").exact_width(panel_width).resizable(false)
         .frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(20,14))).show(ctx,|ui|{
       ui.horizontal(|ui|{
-        ui.label(RichText::new("任务详情").size(13.).color(MUTED));
+        row_text(ui,"任务详情",110.,28.,FontId::proportional(13.),MUTED);
         ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
           if ui.add(quiet_button("×").min_size(Vec2::new(26.,25.))).clicked(){close=true}
         });
@@ -93,7 +93,7 @@ impl TodoApp {
       let body_height=(ui.available_height()-62.).max(80.);
       egui::ScrollArea::vertical().id_salt("detail-body").auto_shrink([false,false]).max_height(body_height).show(ui,|ui|{
         ui.add_space(10.);
-        ui.add(TextEdit::singleline(&mut d.task.title).desired_width(f32::INFINITY).font(heading(23.)).frame(false).hint_text("未命名任务"));
+        ui.add(TextEdit::singleline(&mut d.task.title).desired_width(f32::INFINITY).font(heading(23.)).margin(egui::Margin::ZERO).frame(false).hint_text("未命名任务"));
         ui.add_space(15.);
         label(ui,"状态");ui.add_space(3.);
         ui.horizontal(|ui|{
@@ -114,27 +114,24 @@ impl TodoApp {
         calendar_picker(ui,&mut d.due,&mut d.calendar_month);
         ui.add_space(12.);ui.separator();ui.add_space(4.);
         ui.horizontal(|ui|{
-          ui.label(RichText::new("描述").font(heading(15.)));
+          row_text(ui,"描述",70.,28.,heading(15.),TEXT);
           ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
             if chip(ui,"预览",50.,self.preview,None,false,26.).clicked(){self.preview=true;}
             if chip(ui,"编辑",50.,!self.preview,None,false,26.).clicked(){self.preview=false;}
           });
         });
-        if self.preview{
-          Frame::new().stroke(Stroke::new(1_f32,LINE)).corner_radius(6.).inner_margin(12).show(ui,|ui|{
-            ui.set_min_width(ui.available_width());ui.set_min_height(160.);
-            markdown(ui,&d.task.description);
-          });
-        }else{
-          ui.add(TextEdit::multiline(&mut d.task.description).desired_width(f32::INFINITY).desired_rows(8).hint_text("输入描述，支持 Markdown…"));
-        }
+        Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1_f32,LINE)).corner_radius(6.).inner_margin(12).show(ui,|ui|{
+          ui.set_min_width(ui.available_width());ui.set_min_height(160.);
+          if self.preview{markdown(ui,&d.task.description);}
+          else{ui.add(TextEdit::multiline(&mut d.task.description).frame(false).margin(egui::Margin::ZERO).desired_width(f32::INFINITY).desired_rows(8).hint_text("输入描述，支持 Markdown…"));}
+        });
       });
       ui.separator();
       ui.horizontal(|ui|{
-        if d.task.id!=0{delete=ui.add_enabled(!self.load_failed,quiet_button("删除任务")).clicked();}
+        if d.task.id!=0{delete=ui.add_enabled(!self.load_failed,quiet_button("删除任务").min_size(Vec2::new(70.,34.))).clicked();}
         ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
           save=ui.add_enabled(!self.load_failed,action_button("保存").min_size(Vec2::new(82.,34.))).clicked();
-          cancel=ui.add_sized([66.,34.],egui::Button::new("取消")).clicked();
+          cancel=ui.add_sized([66.,34.],egui::Button::new("取消").fill(Color32::WHITE).stroke(Stroke::new(1_f32,LINE)).corner_radius(6.)).clicked();
         });
       });
     });
@@ -170,9 +167,10 @@ impl TodoApp {
       let q=self.search.trim().to_lowercase();let mut rows:Vec<Task>=self.db.tasks.iter().filter(|t|self.view.matches(t,now)&&self.status_filter.matches(t.status)&&self.priority_filter.is_none_or(|p|t.priority==p)&&(q.is_empty()||t.title.to_lowercase().contains(&q)||t.description.to_lowercase().contains(&q))).cloned().collect();
       rows.sort_by(|a,b|{let done=(a.status==Status::Done).cmp(&(b.status==Status::Done));if done!=std::cmp::Ordering::Equal {return done}match self.sort{Sort::Due=>a.due.as_deref().unwrap_or("9999").cmp(b.due.as_deref().unwrap_or("9999")).then(a.priority.cmp(&b.priority)),Sort::Priority=>a.priority.cmp(&b.priority).then(a.due.as_deref().unwrap_or("9999").cmp(b.due.as_deref().unwrap_or("9999"))),Sort::Newest=>b.created_at.cmp(&a.created_at)}.then(a.id.cmp(&b.id))});
       ui.horizontal(|ui|{
-        ui.label(RichText::new("任务列表").font(heading(18.)));
-        ui.label(RichText::new(format!("{} 项",rows.len())).size(12.).color(MUTED));
+        row_text(ui,"任务列表",77.,32.,heading(18.),TEXT);
+        row_text(ui,&format!("{} 项",rows.len()),60.,32.,FontId::proportional(12.),MUTED);
         ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+          ui.spacing_mut().interact_size.y=32.;
           ComboBox::from_id_salt("sort").icon(chevron).width(103.).selected_text(self.sort.label()).show_ui(ui,|ui|{for s in [Sort::Due,Sort::Priority,Sort::Newest]{ui.selectable_value(&mut self.sort,s,s.label());}});
           // Preserve the existing priority and quick-view filters without a permanent sidebar.
           let extra=self.view!=View::All||self.priority_filter.is_some();
@@ -234,11 +232,22 @@ impl TodoApp {
 }
 fn columns(w:f32)->(f32,f32,f32){(w*0.51,w*0.66,w*0.78)}
 fn search_field(ui:&mut egui::Ui,search:&mut String){
-    ui.add(TextEdit::singleline(search).hint_text("搜索任务…").desired_width(ui.available_width().min(240.).max(100.)).margin(egui::Margin::symmetric(10,7)));
+    let width=ui.available_width().min(266.).max(120.);
+    let (r,_)=ui.allocate_exact_size(Vec2::new(width,32.),Sense::hover());
+    let bg=Color32::from_rgb(249,248,246);
+    let p=ui.painter();
+    p.rect_filled(r,6.,bg);
+    p.rect_stroke(r,6.,Stroke::new(1_f32,LINE),egui::StrokeKind::Inside);
+    let c=r.left_center()+Vec2::new(14.,0.);
+    p.circle_stroke(c-Vec2::new(1.5,1.5),4.5,Stroke::new(1.25_f32,MUTED));
+    p.line_segment([c+Vec2::new(2.,2.),c+Vec2::new(6.,6.)],Stroke::new(1.25_f32,MUTED));
+    let edit_rect=Rect::from_min_max(r.min+Vec2::new(27.,1.),r.max-Vec2::new(8.,1.));
+    ui.put(edit_rect,TextEdit::singleline(search).frame(false).hint_text("搜索任务…")
+       .desired_width(edit_rect.width()).margin(egui::Margin::symmetric(0,5)));
 }
 fn status_controls(ui:&mut egui::Ui,filter:&mut StatusFilter)->Vec<Rect>{
     let mut controls=Vec::with_capacity(5);
-    ui.label(RichText::new("状态").size(13.).color(MUTED));
+    row_text(ui,"状态",30.,32.,FontId::proportional(13.),MUTED);
     let all=chip(ui,"全部",52.,filter.all(),None,false,32.).on_hover_text("查看所有状态");
     controls.push(all.rect);
     if all.clicked(){filter.set_all(true);}
@@ -249,7 +258,7 @@ fn status_controls(ui:&mut egui::Ui,filter:&mut StatusFilter)->Vec<Rect>{
       controls.push(r.rect);
       if r.clicked(){*filter.selected_mut(status)=!selected;}
     }
-    if !filter.all(){ui.label(RichText::new(format!("已选 {} 项",Status::ALL.into_iter().filter(|s|filter.matches(*s)).count())).size(11.).color(MUTED));}
+    if !filter.all(){row_text(ui,&format!("已选 {} 项",Status::ALL.into_iter().filter(|s|filter.matches(*s)).count()),65.,32.,FontId::proportional(11.5),MUTED);}
     controls
 }
 fn display_due(task:&Task)->String{
@@ -260,23 +269,30 @@ fn display_due(task:&Task)->String{
     "无截止日期".into()
 }
 // A native, keyboard-focusable button with an explicit selected state.
+fn paint_check(painter:&egui::Painter,c:egui::Pos2,color:Color32){
+    let stroke=Stroke::new(1.65_f32,color);
+    painter.line_segment([c+Vec2::new(-3.8,0.),c+Vec2::new(-1.,2.6)],stroke);
+    painter.line_segment([c+Vec2::new(-1.,2.6),c+Vec2::new(4.,-3.3)],stroke);
+}
+fn row_text(ui:&mut egui::Ui,text:&str,width:f32,height:f32,font:FontId,color:Color32){
+    let (r,_)=ui.allocate_exact_size(Vec2::new(width,height),Sense::hover());
+    ui.painter().text(r.left_center(),Align2::LEFT_CENTER,text,font,color);
+}
 fn chip(ui:&mut egui::Ui,label:&str,width:f32,selected:bool,dot:Option<Color32>,check:bool,height:f32)->egui::Response{
     let fg=if selected{Color32::from_rgb(45,99,152)}else{MUTED};
     let bg=if selected{Color32::from_rgb(233,241,250)}else{Color32::WHITE};
     let border=if selected{Color32::from_rgb(197,217,239)}else{LINE};
-    let text=if check&&selected{format!("✓ {label}")}else{label.to_owned()};
-    let button=egui::Button::new(RichText::new(text).size(12.5).color(fg))
+    let button=egui::Button::new(RichText::new(label).color(Color32::TRANSPARENT).size(12.5))
         .fill(bg).stroke(Stroke::new(1_f32,border)).corner_radius(6.);
     let response=ui.add_sized([width,height],button);
+    let painter=ui.painter();
+    let shift=if check&&selected{5.}else{0.};
+    painter.text(response.rect.center()+Vec2::new(shift,0.),Align2::CENTER_CENTER,label,
+        if selected{heading(13.)}else{FontId::proportional(13.)},fg);
+    if check&&selected{paint_check(painter,response.rect.left_center()+Vec2::new(13.,0.),fg);}
     if let Some(dot_color)=dot{
-        // A small status swatch, positioned beside the label without changing alignment.
-        ui.painter().circle_filled(response.rect.left_center()+Vec2::new(8.,0.),2.6,dot_color);
-        if selected {
-            let c=response.rect.right_center()-Vec2::new(8.,0.);
-            let stroke=Stroke::new(1.3_f32,fg);
-            ui.painter().line_segment([c+Vec2::new(-3.,0.),c+Vec2::new(-1.,2.)],stroke);
-            ui.painter().line_segment([c+Vec2::new(-1.,2.),c+Vec2::new(3.,-3.)],stroke);
-        }
+        painter.circle_filled(response.rect.left_center()+Vec2::new(8.,0.),2.8,dot_color);
+        if selected{paint_check(painter,response.rect.right_center()-Vec2::new(8.,0.),fg);}
     }
     response
 }
@@ -296,7 +312,7 @@ fn chevron(ui:&egui::Ui,rect:Rect,visuals:&egui::style::WidgetVisuals,is_open:bo
 }
 fn calendar_picker(ui:&mut egui::Ui,due:&mut String,month:&mut NaiveDate){
     let shown=if due.is_empty(){"选择截止时间".to_owned()}else{due.clone()};
-    let response=ui.scope(|ui|{ui.spacing_mut().interact_size.y=36.;ComboBox::from_id_salt("due-calendar").icon(chevron).width(ui.available_width()).selected_text(format!("　 {shown}"))
+    let response=ui.scope(|ui|{ui.spacing_mut().interact_size.y=36.;ComboBox::from_id_salt("due-calendar").icon(chevron).width(ui.available_width()).selected_text(RichText::new(&shown).color(Color32::TRANSPARENT))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui,|ui|{
       ui.set_min_width(245.);ui.spacing_mut().interact_size.y=27.;
       ui.horizontal(|ui|{
@@ -334,17 +350,19 @@ fn calendar_picker(ui:&mut egui::Ui,due:&mut String,month:&mut NaiveDate){
     p.rect_stroke(Rect::from_center_size(c,Vec2::new(13.,12.)),2.,stroke,egui::StrokeKind::Inside);
     p.line_segment([c+Vec2::new(-6.,-2.),c+Vec2::new(6.,-2.)],stroke);
     for x in [-3.,3.]{p.line_segment([c+Vec2::new(x,-8.),c+Vec2::new(x,-4.)],stroke);}
+    let text_rect=Rect::from_min_max(response.rect.min+Vec2::new(31.,0.),response.rect.max-Vec2::new(30.,0.));
+    p.with_clip_rect(text_rect).text(text_rect.left_center(),Align2::LEFT_CENTER,&shown,FontId::proportional(13.5),if due.is_empty(){MUTED}else{TEXT});
 }
 fn configure(ctx:&Context)->bool {
  let mut style=(*ctx.style()).clone();
  let mut v=egui::Visuals::light();
- v.override_text_color=Some(TEXT);
+ v.override_text_color=None;
  v.window_fill=Color32::WHITE;v.panel_fill=Color32::WHITE;v.extreme_bg_color=Color32::WHITE;
  v.faint_bg_color=BG;v.code_bg_color=BG;
  v.selection.bg_fill=SELECT_ROW;v.selection.stroke=Stroke::new(1_f32,BLUE);
  v.window_stroke=Stroke::new(1_f32,LINE);
  for (w,fill,border,fg) in [
-   (&mut v.widgets.noninteractive,Color32::WHITE,LINE,MUTED),
+   (&mut v.widgets.noninteractive,Color32::WHITE,LINE,TEXT),
    (&mut v.widgets.inactive,Color32::WHITE,LINE,TEXT),
    (&mut v.widgets.hovered,HOVER,Color32::from_rgb(218,217,214),TEXT),
    (&mut v.widgets.active,SELECTED,Color32::from_rgb(205,204,200),TEXT),
@@ -360,7 +378,9 @@ fn configure(ctx:&Context)->bool {
  style.text_styles.insert(egui::TextStyle::Button,FontId::proportional(13.));
  style.text_styles.insert(egui::TextStyle::Small,FontId::proportional(11.));
  style.text_styles.insert(egui::TextStyle::Heading,heading(22.));
- ctx.set_style(style);
+ ctx.set_theme(egui::Theme::Light);
+ ctx.set_style_of(egui::Theme::Light,style.clone());
+ ctx.set_style_of(egui::Theme::Dark,style);
  let windows=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from("C:/Windows"));
  let candidates=[(windows.join("Fonts/msyh.ttc"),0),(windows.join("Fonts/simsun.ttc"),0),(PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),2)];
  let mut fonts=egui::FontDefinitions::default();
@@ -429,9 +449,11 @@ mod visual_tests {
    for status in Status::ALL { let mut t=Task::blank();t.title=format!("{}任务示例",status.label());t.description="**描述**".into();t.status=status;db.upsert(t).unwrap(); }
    let draft=Some(Draft::new(db.tasks[2].clone()));
    let mut app=TodoApp{db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true};
-   for size in [Vec2::new(995.,650.),Vec2::new(1360.,860.)] {
-     let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
-     let output=ctx.run(raw,|ctx|{app.detail(ctx);app.main_panel(ctx,Local::now());});
+   for (size,dpi) in [(Vec2::new(995.,650.),1.0),(Vec2::new(1360.,860.),1.25),(Vec2::new(1360.,800.),1.5),(Vec2::new(1360.,860.),2.0)] {
+     let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
+     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpi);
+     raw.system_theme=Some(egui::Theme::Dark);
+     let output=ctx.run(raw,|ctx|{assert!(!ctx.style().visuals.dark_mode);assert_eq!(ctx.style().visuals.widgets.inactive.bg_stroke.color,LINE);app.detail(ctx);app.main_panel(ctx,Local::now());});
      assert!(!output.shapes.is_empty());
      fn visible_text(shape:&egui::Shape,clip:Rect,needle:&str)->bool{
        match shape{
@@ -459,7 +481,7 @@ mod screenshot_test {
    let ctx=Context::default();configure(&ctx);
    let mut db=Database::default();
    for (title,status,priority,due) in [
-       ("完善通知服务接口",Status::Doing,Priority::High,Some("2026-12-24")),
+       ("完善通知服务接口",Status::Doing,Priority::High,None),
        ("整理测试用例文档",Status::Todo,Priority::Medium,Some("2026-12-25")),
        ("确认接口鉴权方案",Status::Blocked,Priority::High,Some("2026-12-26")),
        ("更新 Android 客户端",Status::Doing,Priority::Medium,Some("2026-12-27")),
@@ -468,10 +490,13 @@ mod screenshot_test {
        ("提交代码审查",Status::Done,Priority::Medium,Some("2026-12-23")),
        ("确认版本发布",Status::Done,Priority::Low,Some("2026-12-22")),
    ] {let mut t=Task::blank();t.title=title.into();t.status=status;t.priority=priority;t.due=due.map(str::to_owned);t.description="## 开发事项\n- [x] 定义消息读取接口\n- [ ] 完善认证及异常处理\n- [ ] 编写接口测试\n\n交付前验证接口和手机通知。".into();db.upsert(t).unwrap();}
-   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:true,quick_add:String::new(),quick_open:false,font_ok:true};
+   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true};
+   app.draft.as_mut().unwrap().task.description.clear();
    let size=Vec2::new(1360.,860.);let mut updates=vec![];let mut final_meshes=vec![];
    for i in 0..3{
-     let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
+     let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
+     raw.system_theme=Some(egui::Theme::Dark);
+     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
      let output=ctx.run(raw,|ctx|{
         app.detail(ctx);app.main_panel(ctx,Local::now());
      });
@@ -509,6 +534,7 @@ mod picker_tests {
    frame(vec![],&mut filter,&mut controls);
    frame(vec![],&mut filter,&mut controls);
    assert!(!filter.matches(Status::Done));
+   assert!(controls.iter().all(|r|(r.center().y-controls[0].center().y).abs()<0.1 && (r.height()-32.).abs()<0.1),"status filters must be aligned and equally tall");
    let click=|index:usize,filter:&mut StatusFilter,controls:&mut Vec<Rect>|{
      let pos=controls[index].center();
      for pressed in [true,false]{
