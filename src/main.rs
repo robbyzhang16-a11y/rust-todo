@@ -78,11 +78,12 @@ impl TodoApp {
  }
  fn delete(&mut self){let Some(id)=self.draft.as_ref().map(|d|d.task.id)else{return};if id==0{self.draft=None;return}let mut db=self.db.clone();db.tasks.retain(|t|t.id!=id);if self.commit(db){self.draft=None}self.confirm_delete=false}
  fn add_quick(&mut self){if self.quick_add.trim().is_empty(){return}if !self.can_switch(){return}let mut t=Task::blank();t.title=self.quick_add.clone();let mut db=self.db.clone();match db.upsert(t){Ok(id)=>{if self.commit(db){self.quick_add.clear();self.quick_open=false;self.open(id)}},Err(e)=>self.error(e)}}
- fn detail(&mut self,ctx:&Context){
-    if self.draft.is_none(){return}
+ fn detail(&mut self,ctx:&Context)->Option<Rect>{
+    if self.draft.is_none(){return None}
     let mut close=false;let mut save=false;let mut cancel=false;let mut delete=false;
-    let panel_width=(ctx.screen_rect().width()*0.295).clamp(340.,420.);
-    egui::SidePanel::right("details").exact_width(panel_width).resizable(false)
+    let (initial,min_width,max_width)=detail_widths(ctx.screen_rect().width());
+    let panel=egui::SidePanel::right("details").default_width(initial)
+        .min_width(min_width).max_width(max_width).resizable(true).show_separator_line(true)
         .frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(20,14))).show(ctx,|ui|{
       ui.horizontal(|ui|{
         row_text(ui,"任务详情",110.,28.,FontId::proportional(13.),MUTED);
@@ -141,6 +142,7 @@ impl TodoApp {
     if cancel{self.draft=None;self.confirm_delete=false;self.okay("已取消修改")}
     if close&&self.can_switch(){self.draft=None}
     if delete{self.confirm_delete=true}
+    Some(panel.response.rect)
  }
  fn main_panel(&mut self,ctx:&Context,now:DateTime<Local>){
     egui::CentralPanel::default().frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(28,24))).show(ctx,|ui|{
@@ -154,7 +156,7 @@ impl TodoApp {
         });
       });
       ui.add_space(20.);
-      if ui.available_width()>=790. {
+      if ui.available_width()>=660. {
         ui.horizontal(|ui|{
           status_controls(ui,&mut self.status_filter);
           ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
@@ -235,6 +237,13 @@ impl TodoApp {
       });
     });
  }
+}
+// A 60/40 initial split. Keep enough space for four status chips and
+// for the table columns when dragging or resizing the outer window.
+fn detail_widths(window:f32)->(f32,f32,f32){
+    let min=340_f32.min(window*0.4);
+    let max=(window-560.).max(min);
+    ((window*0.4).clamp(min,max),min,max)
 }
 fn columns(w:f32)->(f32,f32,f32){(w*0.51,w*0.66,w*0.78)}
 fn search_field(ui:&mut egui::Ui,search:&mut String){
@@ -429,7 +438,7 @@ impl eframe::App for TodoApp{
    if ctx.input(|i|i.key_pressed(egui::Key::N)&&i.modifiers.ctrl){self.new_task()}
    if ctx.input(|i|i.key_pressed(egui::Key::S)&&i.modifiers.ctrl){self.save_draft()}
    if ctx.input(|i|i.viewport().close_requested())&&self.draft.as_ref().is_some_and(Draft::dirty){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error("关闭前请保存或取消未保存的修改。")}
-   self.detail(ctx);self.main_panel(ctx,now);
+   let _=self.detail(ctx);self.main_panel(ctx,now);
    // Never close over a draft, quick-add text, or a pending deletion confirmation.
    let can_restart=!self.draft.as_ref().is_some_and(Draft::dirty)&&self.quick_add.trim().is_empty()&&!self.confirm_delete;
    self.updates.poll(ctx,can_restart);
@@ -453,6 +462,44 @@ mod icon_tests {
 mod visual_tests {
  use super::*;
  #[test]
+ fn split_defaults_to_sixty_forty_and_drag_changes_width(){
+   let ctx=Context::default();configure(&ctx);
+   let mut db=Database::default();let mut task=Task::blank();task.title="拖拽测试".into();let _=db.upsert(task).unwrap();
+   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let size=Vec2::new(1440.,900.);
+   let mut frame=|events:Vec<egui::Event>|{
+       let mut rect=None;
+       let _=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),events,..Default::default()},|ctx|{
+          rect=app.detail(ctx);app.main_panel(ctx,Local::now());
+       });
+       rect.expect("details panel")
+   };
+   frame(vec![]);let initial=frame(vec![]);
+   assert!((initial.width()-size.x*0.4).abs()<=3.,"expected 40% right, got {:?}",initial);
+   let mut drag=|start:egui::Pos2,end:egui::Pos2|{
+       frame(vec![egui::Event::PointerMoved(start)]);
+       frame(vec![egui::Event::PointerButton{pos:start,button:egui::PointerButton::Primary,pressed:true,modifiers:egui::Modifiers::NONE}]);
+       frame(vec![egui::Event::PointerMoved(end)]);
+       frame(vec![egui::Event::PointerButton{pos:end,button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE}]);
+       frame(vec![])
+   };
+   let start=egui::pos2(initial.left(),size.y*0.65);
+   let wider=drag(start,start-Vec2::new(120.,0.));
+   assert!(wider.width()>initial.width()+80.,"drag left should widen panel: {wider:?}");
+   let start=egui::pos2(wider.left(),size.y*0.65);
+   let narrower=drag(start,start+Vec2::new(200.,0.));
+   assert!(narrower.width()<wider.width()-150.,"drag right should narrow panel: {narrower:?}");
+   let start=egui::pos2(narrower.left(),size.y*0.65);
+   let min=drag(start,egui::pos2(size.x-10.,start.y));
+   assert!(min.width()>=339.,"minimum detail width violated");
+   assert!(min.width()<=341.,"drag reaches min");
+   let start=egui::pos2(min.left(),size.y*0.65);
+   let max=drag(start,egui::pos2(10.,start.y));
+   assert!(max.width()<=size.x-559.,"minimum main width violated");
+   let (initial,min,max)=detail_widths(995.);
+   assert!((initial-398.).abs()<1.&&min==340.&&max==435.);
+ }
+ #[test]
  fn notion_style_layout_at_minimum_and_regular_width() {
    let ctx=Context::default();
    configure(&ctx);
@@ -464,7 +511,7 @@ mod visual_tests {
      let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
      raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpi);
      raw.system_theme=Some(egui::Theme::Dark);
-     let output=ctx.run(raw,|ctx|{assert!(!ctx.style().visuals.dark_mode);assert_eq!(ctx.style().visuals.widgets.inactive.bg_stroke.color,LINE);app.detail(ctx);app.main_panel(ctx,Local::now());});
+     let output=ctx.run(raw,|ctx|{assert!(!ctx.style().visuals.dark_mode);assert_eq!(ctx.style().visuals.widgets.inactive.bg_stroke.color,LINE);let _=app.detail(ctx);app.main_panel(ctx,Local::now());});
      assert!(!output.shapes.is_empty());
      fn visible_text(shape:&egui::Shape,clip:Rect,needle:&str)->bool{
        match shape{
@@ -509,7 +556,7 @@ mod screenshot_test {
      raw.system_theme=Some(egui::Theme::Dark);
      raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
      let output=ctx.run(raw,|ctx|{
-        app.detail(ctx);app.main_panel(ctx,Local::now());
+        let _=app.detail(ctx);app.main_panel(ctx,Local::now());
      });
      for (n,(id,delta)) in output.textures_delta.set.into_iter().enumerate(){
        let size=delta.image.size();let pixels:Vec<u8>=match delta.image {
