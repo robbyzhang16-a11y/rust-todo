@@ -29,6 +29,7 @@ jobs:
         run: |
           rustup target add x86_64-pc-windows-msvc
           $env:TODO_UI_SNAPSHOT = Join-Path $env:RUNNER_TEMP "todo-ui-review"
+          $env:TODO_TEST_LIVE_RELEASE = "1"
           cargo test --locked --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release --target x86_64-pc-windows-msvc
@@ -49,7 +50,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/rust-todo.exe).Path
           $output = (Resolve-Path dist).Path
-          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.0.4" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
+          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.0.5" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path dist/RustTodo-Setup-x64.exe)) { throw "Installer missing" }
       - name: Verify upgrade, icon, shortcut cleanup and uninstall
@@ -58,7 +59,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force prior | Out-Null
-          gh release download v1.0.3 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
+          gh release download v1.0.4 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $p = Start-Process -FilePath (Resolve-Path prior/RustTodo-Setup-x64.exe) -ArgumentList '/S' -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Previous installer failed" }
@@ -67,11 +68,24 @@ jobs:
           $dataDir = Join-Path $env:LOCALAPPDATA 'RustTodo'
           New-Item -ItemType Directory -Force $dataDir | Out-Null
           $dataFile=Join-Path $dataDir 'tasks.json'
-          '{"schema_version":1,"next_id":1,"tasks":[]}' | Set-Content -Encoding ascii $dataFile
+          '{"schema_version":1,"next_id":2,"tasks":[{"id":1,"title":"upgrade-test","description":"**keep**","status":"Todo","priority":"Medium","due":"2026-12-24","created_at":"2026-12-24T00:00:00Z","updated_at":"2026-12-24T00:00:00Z","completed_at":null}]}' | Set-Content -Encoding ascii $dataFile
           $before = (Get-FileHash $dataFile).Hash
-          $p = Start-Process -FilePath (Resolve-Path dist/RustTodo-Setup-x64.exe) -ArgumentList '/S' -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\RustTodo'
+          $stage = Join-Path $dataDir 'updates\rusttodo-ci'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          $installer = Join-Path $stage 'RustTodo-Setup-x64.exe'
+          Copy-Item dist/RustTodo-Setup-x64.exe $installer
+          $helper = Join-Path $stage 'update-helper.exe'
+          Copy-Item target/x86_64-pc-windows-msvc/release/rust-todo.exe $helper
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          $bytes = (Get-Item $installer).Length
+          $parent = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 3"' -PassThru
+          $args = '--apply-update {0} "{1}" "{2}" 1.0.5 {3} {4}' -f $parent.Id, (Join-Path $dir 'rust-todo.exe'), $installer, $bytes, $hash
+          $p = Start-Process -FilePath $helper -ArgumentList $args -PassThru
+          if (!$p.WaitForExit(180000)) { throw "In-app update timed out" }
+          if ($p.ExitCode -ne 0) { throw "In-app updater failed: $($p.ExitCode)" }
+          Start-Sleep -Seconds 2
+          Get-Process -Name rust-todo -ErrorAction SilentlyContinue | Stop-Process -Force
           if (!(Test-Path "$dir\rust-todo.exe")) { throw "Installed application missing" }
           if ((Get-FileHash $dataFile).Hash -ne $before) { throw "Upgrade changed local task data" }
           $links = @(Get-ChildItem -LiteralPath $menu -Filter '*.lnk')
@@ -96,15 +110,15 @@ jobs:
         with:
           name: RustTodo-Windows-x64
           path: dist/*
-      - name: Publish v1.0.4 release
+      - name: Publish v1.0.5 release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v1.0.4 --repo "$env:GITHUB_REPOSITORY" 2>$null
+          gh release view v1.0.5 --repo "$env:GITHUB_REPOSITORY" 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "v1.0.4 already exists; preserving published installer"
+            Write-Host "v1.0.5 already exists; preserving published installer"
             exit 0
           }
-          gh release create v1.0.4 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.0.4' --notes 'Polished alignment and consistent Windows theme, vector check marks, calendar label spacing, and visible search and description frames. Existing data is preserved.'
+          gh release create v1.0.5 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.0.5' --notes 'Built-in automatic update: background check, verified download, silent per-user upgrade, safe restart. Task data is preserved.'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

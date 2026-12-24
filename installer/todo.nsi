@@ -3,7 +3,7 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !ifndef APP_VERSION
-  !define APP_VERSION "1.0.4"
+  !define APP_VERSION "1.0.5"
 !endif
 !ifndef APP_EXE
   !define APP_EXE "..\target\release\rust-todo.exe"
@@ -16,6 +16,7 @@ Name "Rust Todo"
 !define MUI_UNICON "..\assets\todo.ico"
 OutFile "${OUTPUT_DIR}\RustTodo-Setup-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\RustTodo"
+InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustTodo" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 VIProductVersion "${APP_VERSION}.0"

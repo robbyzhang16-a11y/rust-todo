@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod model;
+mod updater;
 use model::*;
 use chrono::{Local, DateTime, Datelike, NaiveDate, Months};
 use eframe::egui::{self, Align, Align2, Color32, ComboBox, Context, FontData, FontFamily, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit, Vec2};
@@ -45,13 +46,14 @@ impl Draft{
  fn dirty(&self)->bool{self.task!=self.original||self.due!=self.original_due}
 }
 struct TodoApp {
- db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:StatusFilter, priority_filter:Option<Priority>, sort:Sort, search:String, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool
+ db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:StatusFilter, priority_filter:Option<Priority>, sort:Sort, search:String, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool, updates:updater::UpdateUi
 }
 impl TodoApp {
  fn new(cc:&eframe::CreationContext<'_>)->Self{
     let font_ok=configure(&cc.egui_ctx);
+    let mut updates=updater::UpdateUi::default();updates.init(&cc.egui_ctx);
     let path=data_path();let (db,message,load_failed)=match Database::load(&path){Ok(db)=>(db,"本地存储 · 已就绪".into(),false),Err(e)=>(Database::default(),e,true)};
-    Self{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok}
+    Self{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok,updates}
  }
  fn error(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=true}
  fn okay(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=false}
@@ -220,6 +222,10 @@ impl TodoApp {
       ui.with_layout(Layout::bottom_up(Align::Min),|ui|{
         ui.horizontal(|ui|{
           ui.label(RichText::new(format!("显示 {} 项任务",rows.len())).size(12.).color(MUTED));
+          let update_label=if self.updates.error{"更新失败 · 重试".into()}else if self.updates.busy{"更新中…".into()}else if !self.updates.can_check(){"更新待重启".into()}else if self.updates.status=="已是最新版"{"检查更新".into()}else{self.updates.status.clone()};
+          ui.label(RichText::new(format!("v{}",updater::VERSION)).size(11.).color(MUTED));
+          if ui.add_enabled(self.updates.can_check(),quiet_button(&update_label)).on_hover_text(&self.updates.status).clicked(){self.updates.start(ctx);}
+
           ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
             ui.label(RichText::new(&self.message).size(12.).color(if self.is_error{RED}else{MUTED}));
             if !self.font_ok{ui.label(RichText::new("中文字体未找到").size(12.).color(RED));}
@@ -424,10 +430,15 @@ impl eframe::App for TodoApp{
    if ctx.input(|i|i.key_pressed(egui::Key::S)&&i.modifiers.ctrl){self.save_draft()}
    if ctx.input(|i|i.viewport().close_requested())&&self.draft.as_ref().is_some_and(Draft::dirty){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error("关闭前请保存或取消未保存的修改。")}
    self.detail(ctx);self.main_panel(ctx,now);
+   // Never close over a draft, quick-add text, or a pending deletion confirmation.
+   let can_restart=!self.draft.as_ref().is_some_and(Draft::dirty)&&self.quick_add.trim().is_empty()&&!self.confirm_delete;
+   self.updates.poll(ctx,can_restart);
+
    if self.confirm_delete {egui::Window::new("确认删除").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.label("确定删除此任务？此操作不能撤销。");ui.horizontal(|ui|{if ui.button("取消").clicked(){self.confirm_delete=false}if ui.button(RichText::new("删除").color(RED)).clicked(){self.delete()}});});}
  }
 }
 fn main()->eframe::Result<()>{
+ if updater::handle_command_line(){return Ok(())}
  let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/todo.png")).expect("embedded Todo icon");
  let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1360.,860.]).with_min_inner_size([995.,650.]).with_icon(icon),..Default::default()};
  eframe::run_native("Rust Todo",opts,Box::new(|cc|Ok(Box::new(TodoApp::new(cc)))))
@@ -448,7 +459,7 @@ mod visual_tests {
    let mut db=Database::default();
    for status in Status::ALL { let mut t=Task::blank();t.title=format!("{}任务示例",status.label());t.description="**描述**".into();t.status=status;db.upsert(t).unwrap(); }
    let draft=Some(Draft::new(db.tasks[2].clone()));
-   let mut app=TodoApp{db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true};
+   let mut app=TodoApp{db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    for (size,dpi) in [(Vec2::new(995.,650.),1.0),(Vec2::new(1360.,860.),1.25),(Vec2::new(1360.,800.),1.5),(Vec2::new(1360.,860.),2.0)] {
      let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
      raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpi);
@@ -490,7 +501,7 @@ mod screenshot_test {
        ("提交代码审查",Status::Done,Priority::Medium,Some("2026-12-23")),
        ("确认版本发布",Status::Done,Priority::Low,Some("2026-12-22")),
    ] {let mut t=Task::blank();t.title=title.into();t.status=status;t.priority=priority;t.due=due.map(str::to_owned);t.description="## 开发事项\n- [x] 定义消息读取接口\n- [ ] 完善认证及异常处理\n- [ ] 编写接口测试\n\n交付前验证接口和手机通知。".into();db.upsert(t).unwrap();}
-   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true};
+   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    app.draft.as_mut().unwrap().task.description.clear();
    let size=Vec2::new(1360.,860.);let mut updates=vec![];let mut final_meshes=vec![];
    for i in 0..3{
