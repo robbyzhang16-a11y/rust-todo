@@ -104,13 +104,13 @@ impl TodoApp {
           let available=(ui.available_width()-18.).max(220.);
           for (s,ratio) in Status::ALL.into_iter().zip([0.21,0.29,0.21,0.29]){
             let active=d.task.status==s;
-            if chip(ui,s.label(),available*ratio,active,Some(color(s).0),false,32.).clicked(){d.task.status=s}
+            if chip(ui,s.label(),available*ratio,active,32.).clicked(){d.task.status=s}
           }
         });
         ui.add_space(12.);label(ui,"优先级");ui.add_space(3.);
         ui.horizontal(|ui|{
           for p in Priority::ALL{
-            if chip(ui,p.label(),64.,d.task.priority==p,None,false,32.).clicked(){d.task.priority=p}
+            if chip(ui,p.label(),64.,d.task.priority==p,32.).clicked(){d.task.priority=p}
           }
         });
         ui.add_space(12.);label(ui,"截止时间");ui.add_space(3.);
@@ -119,8 +119,8 @@ impl TodoApp {
         ui.horizontal(|ui|{
           row_text(ui,"描述",70.,28.,heading(15.),TEXT);
           ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-            if chip(ui,"预览",50.,self.preview,None,false,26.).clicked(){self.preview=true;}
-            if chip(ui,"编辑",50.,!self.preview,None,false,26.).clicked(){self.preview=false;}
+            if chip(ui,"预览",50.,self.preview,26.).clicked(){self.preview=true;}
+            if chip(ui,"编辑",50.,!self.preview,26.).clicked(){self.preview=false;}
           });
         });
         Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1_f32,LINE)).corner_radius(6.).inner_margin(12).show(ui,|ui|{
@@ -208,7 +208,7 @@ impl TodoApp {
           let title_rect=Rect::from_min_max(r.min+Vec2::new(32.,0.),egui::pos2(r.left()+cols.0-8.,r.bottom()));
           let tp=p.with_clip_rect(title_rect);
           tp.text(title_rect.left_center(),Align2::LEFT_CENTER,&task.title,if active{heading(14.)}else{FontId::proportional(14.)},if task.status==Status::Done{MUTED}else{TEXT});
-          let (fg,bg)=color(task.status);let badge=Rect::from_min_size(egui::pos2(r.left()+cols.0,r.center().y-12.),Vec2::new(if task.status==Status::Doing||task.status==Status::Done{75.}else{58.},24.));p.rect_filled(badge,4.,bg);p.circle_filled(badge.left_center()+Vec2::new(9.,0.),3.,fg);p.text(badge.left_center()+Vec2::new(17.,0.),Align2::LEFT_CENTER,task.status.label(),FontId::proportional(12.),fg);
+          let (fg,bg)=color(task.status);let badge=Rect::from_min_size(egui::pos2(r.left()+cols.0,r.center().y-12.),Vec2::new(if task.status==Status::Doing||task.status==Status::Done{75.}else{58.},24.));p.rect_filled(badge,4.,bg);p.text(badge.center(),Align2::CENTER_CENTER,task.status.label(),FontId::proportional(12.),fg);
           let (fg,bg)=priority_color(task.priority);let tag=Rect::from_min_size(egui::pos2(r.left()+cols.1,r.center().y-12.),Vec2::new(38.,24.));p.rect_filled(tag,4.,bg);p.text(tag.center(),Align2::CENTER_CENTER,task.priority.label(),FontId::proportional(12.),fg);
           p.text(r.left_center()+Vec2::new(cols.2,0.),Align2::LEFT_CENTER,display_due(task),FontId::proportional(12.),if task.overdue(now)||task.due_today(now){RED}else{MUTED});
           p.line_segment([r.left_bottom(),r.right_bottom()],Stroke::new(1_f32,LINE));
@@ -263,13 +263,13 @@ fn search_field(ui:&mut egui::Ui,search:&mut String){
 fn status_controls(ui:&mut egui::Ui,filter:&mut StatusFilter)->Vec<Rect>{
     let mut controls=Vec::with_capacity(5);
     row_text(ui,"状态",30.,32.,FontId::proportional(13.),MUTED);
-    let all=chip(ui,"全部",52.,filter.all(),None,false,32.).on_hover_text("查看所有状态");
+    let all=chip(ui,"全部",52.,filter.all(),32.).on_hover_text("查看所有状态");
     controls.push(all.rect);
     if all.clicked(){filter.set_all(true);}
     for status in Status::ALL {
       let selected=filter.matches(status);
       let width=if matches!(status,Status::Doing|Status::Done){82.}else{70.};
-      let r=chip(ui,status.label(),width,selected,None,true,32.);
+      let r=chip(ui,status.label(),width,selected,32.);
       controls.push(r.rect);
       if r.clicked(){*filter.selected_mut(status)=!selected;}
     }
@@ -283,17 +283,12 @@ fn display_due(task:&Task)->String{
     }
     "无截止日期".into()
 }
-// A native, keyboard-focusable button with an explicit selected state.
-fn paint_check(painter:&egui::Painter,c:egui::Pos2,color:Color32){
-    let stroke=Stroke::new(1.65_f32,color);
-    painter.line_segment([c+Vec2::new(-3.8,0.),c+Vec2::new(-1.,2.6)],stroke);
-    painter.line_segment([c+Vec2::new(-1.,2.6),c+Vec2::new(4.,-3.3)],stroke);
-}
 fn row_text(ui:&mut egui::Ui,text:&str,width:f32,height:f32,font:FontId,color:Color32){
     let (r,_)=ui.allocate_exact_size(Vec2::new(width,height),Sense::hover());
     ui.painter().text(r.left_center(),Align2::LEFT_CENTER,text,font,color);
 }
-fn chip(ui:&mut egui::Ui,label:&str,width:f32,selected:bool,dot:Option<Color32>,check:bool,height:f32)->egui::Response{
+// Centered text and color alone indicate selection; no decorative symbols.
+fn chip(ui:&mut egui::Ui,label:&str,width:f32,selected:bool,height:f32)->egui::Response{
     let fg=if selected{Color32::from_rgb(45,99,152)}else{MUTED};
     let bg=if selected{Color32::from_rgb(233,241,250)}else{Color32::WHITE};
     let border=if selected{Color32::from_rgb(197,217,239)}else{LINE};
@@ -301,14 +296,8 @@ fn chip(ui:&mut egui::Ui,label:&str,width:f32,selected:bool,dot:Option<Color32>,
         .fill(bg).stroke(Stroke::new(1_f32,border)).corner_radius(6.);
     let response=ui.add_sized([width,height],button);
     let painter=ui.painter();
-    let shift=if check&&selected{5.}else{0.};
-    painter.text(response.rect.center()+Vec2::new(shift,0.),Align2::CENTER_CENTER,label,
+    painter.text(response.rect.center(),Align2::CENTER_CENTER,label,
         if selected{heading(13.)}else{FontId::proportional(13.)},fg);
-    if check&&selected{paint_check(painter,response.rect.left_center()+Vec2::new(13.,0.),fg);}
-    if let Some(dot_color)=dot{
-        painter.circle_filled(response.rect.left_center()+Vec2::new(8.,0.),2.8,dot_color);
-        if selected{paint_check(painter,response.rect.right_center()-Vec2::new(8.,0.),fg);}
-    }
     response
 }
 fn due_date(s:&str)->Option<NaiveDate>{s.get(..10).and_then(|d|NaiveDate::parse_from_str(d,"%Y-%m-%d").ok())}
@@ -345,7 +334,7 @@ fn calendar_picker(ui:&mut egui::Ui,due:&mut String,month:&mut NaiveDate){
           if day>0&&day<=last {
             let date=month.with_day(day as u32).unwrap();
             let selected=due_date(due)==Some(date);
-            if chip(ui,&day.to_string(),31.,selected,None,false,28.).clicked(){choose_date(due,date);}
+            if chip(ui,&day.to_string(),31.,selected,28.).clicked(){choose_date(due,date);}
           }else{ui.allocate_space(Vec2::new(31.,28.));}
           if slot%7==6{ui.end_row();}
         }
@@ -580,6 +569,20 @@ mod screenshot_test {
 #[cfg(test)]
 mod picker_tests {
  use super::*;
+ #[test] fn status_buttons_use_color_only(){
+   let ctx=Context::default();configure(&ctx);
+   let mut f=StatusFilter::default();
+   let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(900.,180.))),..Default::default()},|ctx|{
+     egui::CentralPanel::default().show(ctx,|ui|{ui.horizontal(|ui|{status_controls(ui,&mut f);});});
+   });
+   fn decorative(s:&egui::Shape)->bool{match s{
+       egui::Shape::Circle(_)|egui::Shape::LineSegment{..}=>true,
+       egui::Shape::Vec(v)=>v.iter().any(decorative),_=>false
+   }}
+   assert!(out.shapes.iter().all(|s|!decorative(&s.shape)),"status choices must not draw decorative marks");
+   assert!(f.matches(Status::Todo)&&f.matches(Status::Doing)&&f.matches(Status::Blocked)&&!f.matches(Status::Done));
+ }
+
  #[test] fn click_status_controls(){
    let ctx=Context::default();configure(&ctx);
    let mut filter=StatusFilter::default();
