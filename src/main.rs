@@ -62,14 +62,14 @@ impl Draft{
  }
 }
 struct TodoApp {
- db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:StatusFilter, priority_filter:Option<Priority>, sort:Sort, search:String, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool, updates:updater::UpdateUi
+ db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:StatusFilter, priority_filter:Option<Priority>, sort:Sort, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool, updates:updater::UpdateUi
 }
 impl TodoApp {
  fn new(cc:&eframe::CreationContext<'_>)->Self{
     let font_ok=configure(&cc.egui_ctx);
     let mut updates=updater::UpdateUi::default();updates.init(&cc.egui_ctx);
     let path=data_path();let (db,message,load_failed)=match Database::load(&path){Ok(db)=>(db,"本地存储 · 已就绪".into(),false),Err(e)=>(Database::default(),e,true)};
-    Self{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok,updates}
+    Self{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok,updates}
  }
  fn error(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=true}
  fn okay(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=false}
@@ -195,40 +195,20 @@ impl TodoApp {
  }
  fn main_panel(&mut self,ctx:&Context,now:DateTime<Local>){
     egui::CentralPanel::default().frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(28,24))).show(ctx,|ui|{
-      ui.horizontal(|ui|{
-        ui.vertical(|ui|{
-          ui.label(RichText::new("我的任务").font(heading(30.)));
-          ui.label(RichText::new(format!("今天 · {} 月 {} 日",now.month(),now.day())).size(13.).color(MUTED));
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-          if ui.add_enabled(!self.load_failed,action_button("＋ 新建任务").min_size(Vec2::new(132.,36.))).clicked(){self.new_task()}
-        });
-      });
-      ui.add_space(20.);
-      if ui.available_width()>=660. {
-        ui.horizontal(|ui|{
-          status_controls(ui,&mut self.status_filter);
-          ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-            search_field(ui,&mut self.search);
-          });
-        });
-      }else{
-        ui.horizontal_wrapped(|ui|{status_controls(ui,&mut self.status_filter);});
-        ui.horizontal(|ui|{ui.with_layout(Layout::right_to_left(Align::Center),|ui|{search_field(ui,&mut self.search);});});
-      }
-      ui.add_space(21.);
-      let q=self.search.trim().to_lowercase();let mut rows:Vec<Task>=self.db.tasks.iter().filter(|t|self.view.matches(t,now)&&self.status_filter.matches(t.status)&&self.priority_filter.is_none_or(|p|t.priority==p)&&search_matches(t,&q)).cloned().collect();
+      let mut rows:Vec<Task>=self.db.tasks.iter().filter(|t|self.view.matches(t,now)&&self.status_filter.matches(t.status)&&self.priority_filter.is_none_or(|p|t.priority==p)).cloned().collect();
       rows.sort_by(|a,b|{let done=(a.status==Status::Done).cmp(&(b.status==Status::Done));if done!=std::cmp::Ordering::Equal {return done}match self.sort{Sort::Due=>a.due.as_deref().unwrap_or("9999").cmp(b.due.as_deref().unwrap_or("9999")).then(a.priority.cmp(&b.priority)),Sort::Priority=>a.priority.cmp(&b.priority).then(a.due.as_deref().unwrap_or("9999").cmp(b.due.as_deref().unwrap_or("9999"))),Sort::Newest=>b.created_at.cmp(&a.created_at)}.then(a.id.cmp(&b.id))});
       ui.horizontal(|ui|{
         row_text(ui,"任务列表",77.,32.,heading(18.),TEXT);
-        row_text(ui,&format!("{} 项",rows.len()),60.,32.,FontId::proportional(12.),MUTED);
+        row_text(ui,&format!("{} 项",rows.len()),52.,32.,FontId::proportional(12.),MUTED);
+        if ui.add_enabled(!self.load_failed,action_button("＋ 新建任务").min_size(Vec2::new(108.,32.))).clicked(){self.new_task()}
         ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
           ui.spacing_mut().interact_size.y=32.;
           ComboBox::from_id_salt("sort").icon(chevron).width(103.).selected_text(self.sort.label()).show_ui(ui,|ui|{for s in [Sort::Due,Sort::Priority,Sort::Newest]{ui.selectable_value(&mut self.sort,s,s.label());}});
           // Preserve the existing priority and quick-view filters without a permanent sidebar.
-          let extra=self.view!=View::All||self.priority_filter.is_some();
+          let extra=self.view!=View::All||self.priority_filter.is_some()||self.status_filter!=StatusFilter::default();
           ComboBox::from_id_salt("extra-filter").icon(chevron).width(78.).selected_text(if extra{"筛选 · 已启用"}else{"筛选"}).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui,|ui|{
-            label(ui,"快捷筛选");
+            label(ui,"状态");let _=status_controls(ui,&mut self.status_filter);
+            ui.separator();label(ui,"快捷筛选");
             for v in [View::All,View::Today,View::Overdue,View::High]{ui.selectable_value(&mut self.view,v,v.label());}
             ui.separator();label(ui,"优先级");
             ui.selectable_value(&mut self.priority_filter,None,"全部优先级");
@@ -298,9 +278,6 @@ fn detail_widths(window:f32)->(f32,f32,f32){
     let max=(window-560.).max(min);
     ((window*0.4).clamp(min,max),min,max)
 }
-fn search_matches(task:&Task,query:&str)->bool{
-    query.is_empty()||task.title.to_lowercase().contains(query)||task.assignee.to_lowercase().contains(query)||task.description.to_lowercase().contains(query)
-}
 fn columns(w:f32)->(f32,f32,f32,f32){
     // Right-aligned minimum column widths keep the extra field readable even at the narrowest split.
     let due=w-(w*0.20).clamp(100.,160.);
@@ -309,34 +286,18 @@ fn columns(w:f32)->(f32,f32,f32,f32){
     let owner=status-(w*0.18).clamp(80.,180.);
     (owner,status,priority,due)
 }
-fn search_field(ui:&mut egui::Ui,search:&mut String){
-    let width=ui.available_width().min(266.).max(120.);
-    let (r,_)=ui.allocate_exact_size(Vec2::new(width,32.),Sense::hover());
-    let bg=Color32::from_rgb(249,248,246);
-    let p=ui.painter();
-    p.rect_filled(r,6.,bg);
-    p.rect_stroke(r,6.,Stroke::new(1_f32,LINE),egui::StrokeKind::Inside);
-    let c=r.left_center()+Vec2::new(14.,0.);
-    p.circle_stroke(c-Vec2::new(1.5,1.5),4.5,Stroke::new(1.25_f32,MUTED));
-    p.line_segment([c+Vec2::new(2.,2.),c+Vec2::new(6.,6.)],Stroke::new(1.25_f32,MUTED));
-    let edit_rect=Rect::from_min_max(r.min+Vec2::new(27.,1.),r.max-Vec2::new(8.,1.));
-    ui.put(edit_rect,TextEdit::singleline(search).frame(false).hint_text("搜索任务或负责人…")
-       .desired_width(edit_rect.width()).margin(egui::Margin::symmetric(0,5)));
-}
+// Compact status choices appear only when the Filters menu is opened.
 fn status_controls(ui:&mut egui::Ui,filter:&mut StatusFilter)->Vec<Rect>{
     let mut controls=Vec::with_capacity(5);
-    row_text(ui,"状态",30.,32.,FontId::proportional(13.),MUTED);
-    let all=chip(ui,"全部",52.,filter.all(),32.).on_hover_text("查看所有状态");
+    let all=chip(ui,"全部",132.,filter.all(),32.).on_hover_text("查看所有状态");
     controls.push(all.rect);
     if all.clicked(){filter.set_all(true);}
-    for status in Status::ALL {
-      let selected=filter.matches(status);
-      let width=if matches!(status,Status::Doing|Status::Done){82.}else{70.};
-      let r=chip(ui,status.label(),width,selected,32.);
-      controls.push(r.rect);
-      if r.clicked(){*filter.selected_mut(status)=!selected;}
+    for status in Status::ALL{
+        let selected=filter.matches(status);
+        let r=chip(ui,status.label(),132.,selected,32.);
+        controls.push(r.rect);
+        if r.clicked(){*filter.selected_mut(status)=!selected;}
     }
-    if !filter.all(){row_text(ui,&format!("已选 {} 项",Status::ALL.into_iter().filter(|s|filter.matches(*s)).count()),65.,32.,FontId::proportional(11.5),MUTED);}
     controls
 }
 fn display_due(task:&Task)->String{
@@ -532,7 +493,7 @@ mod visual_tests {
  fn split_defaults_to_sixty_forty_and_drag_changes_width(){
    let ctx=Context::default();configure(&ctx);
    let mut db=Database::default();let mut task=Task::blank();task.title="拖拽测试".into();let _=db.upsert(task).unwrap();
-   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    let size=Vec2::new(1440.,900.);
    let mut frame=|events:Vec<egui::Event>|{
        let mut rect=None;
@@ -573,7 +534,7 @@ mod visual_tests {
    let mut db=Database::default();
    for status in Status::ALL { let mut t=Task::blank();t.title=format!("{}任务示例",status.label());t.assignee="张三".into();t.description="**描述**".into();t.status=status;db.upsert(t).unwrap(); }
    let draft=Some(Draft::new(db.tasks[2].clone()));
-   let mut app=TodoApp{db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let mut app=TodoApp{db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    for (size,dpi) in [(Vec2::new(995.,650.),1.0),(Vec2::new(1360.,860.),1.25),(Vec2::new(1360.,800.),1.5),(Vec2::new(1360.,860.),2.0)] {
      let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
      raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpi);
@@ -588,6 +549,13 @@ mod visual_tests {
        }
      }
      assert!(output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"任务列表")),"task list header must be visible at {size:?}");
+     assert!(!output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"我的任务")),"redundant top title must be removed");
+     fn top_button(s:&egui::Shape)->bool{match s{
+       egui::Shape::Text(t)=>t.galley.text()=="＋ 新建任务"&&t.pos.y<85.,
+       egui::Shape::Vec(v)=>v.iter().any(top_button),_=>false
+     }}
+     assert!(output.shapes.iter().any(|s|top_button(&s.shape)),"new task button should be in the list header");
+
      assert!(output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"待办任务示例")),"task rows must remain visible at {size:?}");
      assert!(output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"负责人")),"assignee column must be visible at {size:?}");
      let primitives=ctx.tessellate(output.shapes,output.pixels_per_point);
@@ -616,7 +584,7 @@ mod screenshot_test {
        ("提交代码审查",Status::Done,Priority::Medium,Some("2026-12-23")),
        ("确认版本发布",Status::Done,Priority::Low,Some("2026-12-22")),
    ] {let mut t=Task::blank();t.title=title.into();t.assignee=if priority==Priority::High{"张三"}else{"李四"}.into();t.status=status;t.priority=priority;t.due=due.map(str::to_owned);t.description="## 开发事项\n- [x] 定义消息读取接口\n- [ ] 完善认证及异常处理\n- [ ] 编写接口测试\n\n交付前验证接口和手机通知。".into();db.upsert(t).unwrap();}
-   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    app.draft.as_mut().unwrap().task.description.clear();
    app.draft.as_mut().unwrap().original.description.clear();
    let size=Vec2::new(1360.,860.);let mut updates=vec![];let mut final_meshes=vec![];
@@ -652,8 +620,8 @@ mod picker_tests {
  #[test] fn status_buttons_use_color_only(){
    let ctx=Context::default();configure(&ctx);
    let mut f=StatusFilter::default();
-   let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(900.,180.))),..Default::default()},|ctx|{
-     egui::CentralPanel::default().show(ctx,|ui|{ui.horizontal(|ui|{status_controls(ui,&mut f);});});
+   let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(300.,280.))),..Default::default()},|ctx|{
+     egui::CentralPanel::default().show(ctx,|ui|{ui.vertical(|ui|{status_controls(ui,&mut f);});});
    });
    fn decorative(s:&egui::Shape)->bool{match s{
        egui::Shape::Circle(_)|egui::Shape::LineSegment{..}=>true,
@@ -668,14 +636,14 @@ mod picker_tests {
    let mut filter=StatusFilter::default();
    let mut controls=Vec::new();
    let frame=|events:Vec<egui::Event>,filter:&mut StatusFilter,controls:&mut Vec<Rect>|{
-     let _=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(900.,200.))),events,..Default::default()},|ctx|{
-       egui::CentralPanel::default().show(ctx,|ui|{ui.horizontal(|ui|{*controls=status_controls(ui,filter);});});
+     let _=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(300.,280.))),events,..Default::default()},|ctx|{
+       egui::CentralPanel::default().show(ctx,|ui|{ui.vertical(|ui|{*controls=status_controls(ui,filter);});});
      });
    };
    frame(vec![],&mut filter,&mut controls);
    frame(vec![],&mut filter,&mut controls);
    assert!(!filter.matches(Status::Done));
-   assert!(controls.iter().all(|r|(r.center().y-controls[0].center().y).abs()<0.1 && (r.height()-32.).abs()<0.1),"status filters must be aligned and equally tall");
+   assert!(controls.iter().all(|r|(r.center().x-controls[0].center().x).abs()<0.1 && (r.height()-32.).abs()<0.1),"status filters must be vertically aligned and equally tall");
    let click=|index:usize,filter:&mut StatusFilter,controls:&mut Vec<Rect>|{
      let pos=controls[index].center();
      for pressed in [true,false]{
@@ -706,13 +674,9 @@ mod picker_tests {
 #[cfg(test)]
 mod autosave_tests {
  use super::*;
- #[test] fn assignee_participates_in_search(){
-   let mut task=Task::blank();task.title="接口".into();task.assignee="Alice 张三".into();task.description="说明".into();
-   assert!(search_matches(&task,"alice"));assert!(search_matches(&task,"张三"));assert!(search_matches(&task,"接口"));assert!(search_matches(&task,"说明"));assert!(!search_matches(&task,"李四"));
- }
 
  fn app(path:PathBuf,db:Database)->TodoApp{
-   TodoApp{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()}
+   TodoApp{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()}
  }
  #[test]
  fn debounce_creates_task_and_saves_all_fields_without_button(){
