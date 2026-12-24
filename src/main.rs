@@ -4,7 +4,7 @@ mod updater;
 use model::*;
 use chrono::{Local, DateTime, Datelike, NaiveDate, Months};
 use eframe::egui::{self, Align, Align2, Color32, ComboBox, Context, FontData, FontFamily, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit, Vec2};
-use std::{path::PathBuf,sync::Arc};
+use std::{path::PathBuf,sync::Arc,time::{Duration,Instant}};
 // Calm warm neutrals, restrained blue action color and soft database tags.
 const BLUE:Color32=Color32::from_rgb(45,114,185);
 const TEXT:Color32=Color32::from_rgb(55,53,47);
@@ -39,11 +39,27 @@ impl View{
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Sort{Due,Priority,Newest}
 impl Sort{fn label(self)->&'static str{match self{Self::Due=>"按截止时间",Self::Priority=>"按优先级",Self::Newest=>"按创建时间"}}}
+const AUTO_SAVE_DELAY:Duration=Duration::from_millis(400);
 #[derive(Clone)]
-struct Draft { task:Task, original:Task, due:String, original_due:String, calendar_month:NaiveDate }
+struct PendingSave { task:Task, due:String, at:Instant, failed:bool }
+enum AutoSaveAction { Idle, Wait(Duration), Save }
+#[derive(Clone)]
+struct Draft { task:Task, original:Task, due:String, original_due:String, calendar_month:NaiveDate, pending:Option<PendingSave> }
 impl Draft{
- fn new(task:Task)->Self{let due=task.due.clone().unwrap_or_default();let calendar_month=month_start(due_date(&due).unwrap_or_else(||Local::now().date_naive()));Self{original:task.clone(),task,due:due.clone(),original_due:due,calendar_month}}
+ fn new(task:Task)->Self{let due=task.due.clone().unwrap_or_default();let calendar_month=month_start(due_date(&due).unwrap_or_else(||Local::now().date_naive()));Self{original:task.clone(),task,due:due.clone(),original_due:due,calendar_month,pending:None}}
  fn dirty(&self)->bool{self.task!=self.original||self.due!=self.original_due}
+ fn same_pending(&self)->bool{self.pending.as_ref().is_some_and(|p|p.task==self.task&&p.due==self.due)}
+ fn save_failed(&self)->bool{self.dirty()&&self.same_pending()&&self.pending.as_ref().is_some_and(|p|p.failed)}
+ fn mark_failed(&mut self){self.pending=Some(PendingSave{task:self.task.clone(),due:self.due.clone(),at:Instant::now(),failed:true});}
+ fn observe(&mut self,now:Instant)->AutoSaveAction{
+    if !self.dirty(){self.pending=None;return AutoSaveAction::Idle;}
+    if !self.same_pending(){
+        self.pending=Some(PendingSave{task:self.task.clone(),due:self.due.clone(),at:now+AUTO_SAVE_DELAY,failed:false});
+    }
+    let p=self.pending.as_ref().unwrap();
+    if p.failed{return AutoSaveAction::Idle;} // Retain the draft; retry on correction or explicit retry.
+    if now>=p.at{AutoSaveAction::Save}else{AutoSaveAction::Wait(p.at-now)}
+ }
 }
 struct TodoApp {
  db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:StatusFilter, priority_filter:Option<Priority>, sort:Sort, search:String, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool, updates:updater::UpdateUi
@@ -57,19 +73,42 @@ impl TodoApp {
  }
  fn error(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=true}
  fn okay(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=false}
- fn can_switch(&mut self)->bool{if self.draft.as_ref().is_some_and(Draft::dirty){self.error("有未保存的修改，请先保存或取消。");false}else{true}}
+ fn can_switch(&mut self)->bool{self.save_draft()}
  fn open(&mut self, id:u64){if self.draft.as_ref().is_some_and(|d|d.task.id==id){return}if self.can_switch(){self.draft=self.db.tasks.iter().find(|t|t.id==id).cloned().map(Draft::new);self.preview=false;self.confirm_delete=false}}
  fn new_task(&mut self){if !self.load_failed&&self.can_switch(){let t=Task::blank(); self.draft=Some(Draft::new(t));self.preview=false;self.confirm_delete=false}}
  fn commit(&mut self,db:Database)->bool{
     if self.load_failed {self.error("数据读取失败，为保护原文件暂时禁止写入。");return false}
     match db.save(&self.path){Ok(())=>{self.db=db;self.okay("本地存储 · 已保存");true},Err(e)=>{self.error(e);false}}
  }
- fn save_draft(&mut self){
-    let Some(d)=self.draft.clone() else{return};
-    let mut task=d.task;
-    match normalize_due(&d.due){Ok(due)=>task.due=due,Err(e)=>{self.error(e);return}}
+ fn mark_save_failed(&mut self,msg:impl Into<String>){
+    self.error(msg);if let Some(d)=self.draft.as_mut(){d.mark_failed()}
+ }
+ // Flush before navigating or exiting, or after the idle delay. Never discard invalid data.
+ fn save_draft(&mut self)->bool{
+    let reverted=self.draft.as_ref().is_some_and(|d|!d.dirty()&&d.pending.as_ref().is_some_and(|p|p.failed));
+    if reverted{if let Some(d)=self.draft.as_mut(){d.pending=None;}self.okay("本地存储 · 已保存");}
+    let Some(d)=self.draft.as_ref().filter(|d|d.dirty()).cloned() else{return true};
+    let mut task=d.task.clone();
+    match normalize_due(&d.due){Ok(due)=>task.due=due,Err(e)=>{self.mark_save_failed(e);return false}}
     let mut db=self.db.clone();
-    match db.upsert(task){Ok(id)=>{if self.commit(db){self.draft=self.db.tasks.iter().find(|t|t.id==id).cloned().map(Draft::new);}},Err(e)=>self.error(e)}
+    let id=match db.upsert(task){Ok(id)=>id,Err(e)=>{self.mark_save_failed(e);return false}};
+    if !self.commit(db){if let Some(d)=self.draft.as_mut(){d.mark_failed();}return false}
+    // Keep the text and calendar position still being edited. Persist normalized values,
+    // update ID/timestamps, and make the raw editor text the clean baseline so no repeat write.
+    let mut saved=Draft::new(self.db.tasks.iter().find(|t|t.id==id).expect("saved task").clone());
+    saved.task.title=d.task.title;saved.original=saved.task.clone();
+    saved.due=d.due;saved.original_due=saved.due.clone();saved.calendar_month=d.calendar_month;
+    self.draft=Some(saved);self.okay("本地存储 · 已自动保存");true
+ }
+ fn auto_save_at(&mut self,ctx:&Context,now:Instant){
+    let reverted=self.draft.as_ref().is_some_and(|d|!d.dirty()&&d.pending.as_ref().is_some_and(|p|p.failed));
+    let action=self.draft.as_mut().map_or(AutoSaveAction::Idle,|d|d.observe(now));
+    if reverted{self.okay("本地存储 · 已保存");}
+    match action{
+        AutoSaveAction::Idle=>{},
+        AutoSaveAction::Wait(delay)=>ctx.request_repaint_after(delay),
+        AutoSaveAction::Save=>{self.save_draft();ctx.request_repaint();}
+    }
  }
  fn toggle(&mut self,id:u64){
     if !self.can_switch(){return}
@@ -80,7 +119,7 @@ impl TodoApp {
  fn add_quick(&mut self){if self.quick_add.trim().is_empty(){return}if !self.can_switch(){return}let mut t=Task::blank();t.title=self.quick_add.clone();let mut db=self.db.clone();match db.upsert(t){Ok(id)=>{if self.commit(db){self.quick_add.clear();self.quick_open=false;self.open(id)}},Err(e)=>self.error(e)}}
  fn detail(&mut self,ctx:&Context)->Option<Rect>{
     if self.draft.is_none(){return None}
-    let mut close=false;let mut save=false;let mut cancel=false;let mut delete=false;
+    let mut close=false;let mut retry=false;let mut discard=false;let mut delete=false;
     let (initial,min_width,max_width)=detail_widths(ctx.screen_rect().width());
     let panel=egui::SidePanel::right("details").default_width(initial)
         .min_width(min_width).max_width(max_width).resizable(true).show_separator_line(true)
@@ -133,13 +172,20 @@ impl TodoApp {
       ui.horizontal(|ui|{
         if d.task.id!=0{delete=ui.add_enabled(!self.load_failed,quiet_button("删除任务").min_size(Vec2::new(70.,34.))).clicked();}
         ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-          save=ui.add_enabled(!self.load_failed,action_button("保存").min_size(Vec2::new(82.,34.))).clicked();
-          cancel=ui.add_sized([66.,34.],egui::Button::new("取消").fill(Color32::WHITE).stroke(Stroke::new(1_f32,LINE)).corner_radius(6.)).clicked();
+          if d.save_failed(){
+            retry=ui.add(quiet_button("重试").min_size(Vec2::new(44.,34.))).on_hover_text("重试自动保存").clicked();
+            discard=ui.add(quiet_button("放弃").min_size(Vec2::new(44.,34.))).on_hover_text("仅放弃尚未写入的修改，已保存内容保留").clicked();
+            ui.add(egui::Label::new(RichText::new("未保存").size(12.).color(RED))).on_hover_text(&self.message);
+          }else{
+            let text=if d.task.id==0&&d.task.title.trim().is_empty(){"填写名称后自动保存"}
+              else if d.dirty(){"自动保存中…"}else{"已自动保存"};
+            ui.add_sized([142.,34.],egui::Label::new(RichText::new(text).size(12.).color(MUTED)));
+          }
         });
       });
     });
-    if save{self.save_draft()}
-    if cancel{self.draft=None;self.confirm_delete=false;self.okay("已取消修改")}
+    if retry{self.save_draft();}
+    if discard{self.draft=None;self.confirm_delete=false;self.okay("未保存的修改已放弃")}
     if close&&self.can_switch(){self.draft=None}
     if delete{self.confirm_delete=true}
     Some(panel.response.rect)
@@ -425,11 +471,14 @@ impl eframe::App for TodoApp{
    ctx.request_repaint_after(std::time::Duration::from_secs(30));
    let now=Local::now();
    if ctx.input(|i|i.key_pressed(egui::Key::N)&&i.modifiers.ctrl){self.new_task()}
-   if ctx.input(|i|i.key_pressed(egui::Key::S)&&i.modifiers.ctrl){self.save_draft()}
-   if ctx.input(|i|i.viewport().close_requested())&&self.draft.as_ref().is_some_and(Draft::dirty){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error("关闭前请保存或取消未保存的修改。")}
+   if ctx.input(|i|i.key_pressed(egui::Key::S)&&i.modifiers.ctrl){self.save_draft();}
    let _=self.detail(ctx);self.main_panel(ctx,now);
-   // Never close over a draft, quick-add text, or a pending deletion confirmation.
-   let can_restart=!self.draft.as_ref().is_some_and(Draft::dirty)&&self.quick_add.trim().is_empty()&&!self.confirm_delete;
+   self.auto_save_at(ctx,Instant::now());
+   if ctx.input(|i|i.viewport().close_requested())&&!self.can_switch(){
+      ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+   }
+   // An update must not close over an invalid draft, active editor, quick-add text, or deletion dialog.
+   let can_restart=!self.draft.as_ref().is_some_and(Draft::dirty)&&self.quick_add.trim().is_empty()&&!self.confirm_delete&&!ctx.wants_keyboard_input();
    self.updates.poll(ctx,can_restart);
 
    if self.confirm_delete {egui::Window::new("确认删除").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.label("确定删除此任务？此操作不能撤销。");ui.horizontal(|ui|{if ui.button("取消").clicked(){self.confirm_delete=false}if ui.button(RichText::new("删除").color(RED)).clicked(){self.delete()}});});}
@@ -539,6 +588,7 @@ mod screenshot_test {
    ] {let mut t=Task::blank();t.title=title.into();t.status=status;t.priority=priority;t.due=due.map(str::to_owned);t.description="## 开发事项\n- [x] 定义消息读取接口\n- [ ] 完善认证及异常处理\n- [ ] 编写接口测试\n\n交付前验证接口和手机通知。".into();db.upsert(t).unwrap();}
    let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    app.draft.as_mut().unwrap().task.description.clear();
+   app.draft.as_mut().unwrap().original.description.clear();
    let size=Vec2::new(1360.,860.);let mut updates=vec![];let mut final_meshes=vec![];
    for i in 0..3{
      let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
@@ -620,5 +670,47 @@ mod picker_tests {
    assert_eq!(due,"2028-02-29 18:15");
    due.clear();choose_date(&mut due,feb);
    assert_eq!(due,"2028-02-01");
+ }
+}
+
+#[cfg(test)]
+mod autosave_tests {
+ use super::*;
+ fn app(path:PathBuf,db:Database)->TodoApp{
+   TodoApp{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()}
+ }
+ #[test]
+ fn debounce_creates_task_and_saves_all_fields_without_button(){
+   let dir=tempfile::tempdir().unwrap();let path=dir.path().join("tasks.json");
+   let mut a=app(path.clone(),Database::default());let ctx=Context::default();a.new_task();
+   let now=Instant::now();a.auto_save_at(&ctx,now);assert!(!path.exists());
+   {let d=a.draft.as_mut().unwrap();d.task.title="  测试任务 ".into();d.task.description="**测试**".into();d.task.status=Status::Doing;d.task.priority=Priority::High;d.due="2026-12-24 9:30".into();}
+   a.auto_save_at(&ctx,now);a.auto_save_at(&ctx,now+Duration::from_millis(399));assert!(!path.exists());
+   a.auto_save_at(&ctx,now+AUTO_SAVE_DELAY);
+   let db=Database::load(&path).unwrap();assert_eq!(db.tasks.len(),1);
+   let t=&db.tasks[0];assert_eq!(t.title,"测试任务");assert_eq!(t.description,"**测试**");assert_eq!(t.status,Status::Doing);assert_eq!(t.priority,Priority::High);assert_eq!(t.due.as_deref(),Some("2026-12-24 09:30"));
+   let id=t.id;assert!(!a.draft.as_ref().unwrap().dirty());assert_eq!(a.draft.as_ref().unwrap().task.title,"  测试任务 ");assert_eq!(a.draft.as_ref().unwrap().due,"2026-12-24 9:30");
+   a.auto_save_at(&ctx,now+Duration::from_secs(5));assert_eq!(Database::load(&path).unwrap().tasks[0].updated_at,t.updated_at);
+   {let d=a.draft.as_mut().unwrap();d.task.status=Status::Done;d.due.clear();d.task.description.push_str(" 已完成");}
+   let n=now+Duration::from_secs(6);a.auto_save_at(&ctx,n);a.auto_save_at(&ctx,n+AUTO_SAVE_DELAY);
+   let db=Database::load(&path).unwrap();assert_eq!(db.tasks.len(),1);assert_eq!(db.tasks[0].id,id);assert_eq!(db.tasks[0].status,Status::Done);assert!(db.tasks[0].completed_at.is_some());assert!(db.tasks[0].due.is_none());
+ }
+ #[test]
+ fn switching_flushes_and_invalid_edits_are_not_discarded(){
+   let dir=tempfile::tempdir().unwrap();let path=dir.path().join("tasks.json");let mut db=Database::default();
+   let mut a=Task::blank();a.title="A".into();let first=db.upsert(a).unwrap();let mut b=Task::blank();b.title="B".into();let second=db.upsert(b).unwrap();db.save(&path).unwrap();
+   let mut app=app(path.clone(),db);app.open(first);app.draft.as_mut().unwrap().task.description="新描述".into();
+   app.open(second);assert_eq!(app.draft.as_ref().unwrap().task.id,second);assert_eq!(Database::load(&path).unwrap().tasks[0].description,"新描述");
+   app.draft.as_mut().unwrap().due="bad-date".into();app.open(first);
+   assert_eq!(app.draft.as_ref().unwrap().task.id,second);assert!(app.draft.as_ref().unwrap().save_failed());assert!(Database::load(&path).unwrap().tasks[1].due.is_none());
+   app.draft.as_mut().unwrap().due="2026-12-25".into();app.open(first);
+   assert_eq!(app.draft.as_ref().unwrap().task.id,first);assert_eq!(Database::load(&path).unwrap().tasks[1].due.as_deref(),Some("2026-12-25"));
+ }
+ #[test]
+ fn failed_write_retains_draft_and_retry_saves(){
+   let dir=tempfile::tempdir().unwrap();let bad_parent=dir.path().join("not-a-directory");std::fs::write(&bad_parent,"keep").unwrap();
+   let mut a=app(bad_parent.join("tasks.json"),Database::default());a.new_task();a.draft.as_mut().unwrap().task.title="不能丢失".into();
+   assert!(!a.can_switch());assert!(a.draft.as_ref().unwrap().dirty());assert!(a.draft.as_ref().unwrap().save_failed());assert_eq!(std::fs::read_to_string(&bad_parent).unwrap(),"keep");
+   a.path=dir.path().join("valid.json");assert!(a.save_draft());assert!(!a.draft.as_ref().unwrap().dirty());assert_eq!(Database::load(&a.path).unwrap().tasks[0].title,"不能丢失");
  }
 }

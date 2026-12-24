@@ -102,7 +102,7 @@ impl UpdateUi {
                     Err(e)=>{self.status=format!("更新失败：{e}");self.busy=false;self.error=true;let _=fs::remove_dir_all(r.path.parent().unwrap());}
                 }
             }
-        }else if self.pending.is_some(){self.status="更新已下载，保存或取消修改后自动重启".into();}
+        }else if self.pending.is_some(){self.status="更新已下载，结束编辑后自动重启".into();}
         if self.busy||self.pending.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
     }
     pub fn can_check(&self)->bool{!self.busy&&self.pending.is_none()}
@@ -275,7 +275,7 @@ mod tests{
         let ctx=eframe::egui::Context::default();
         ui.poll(&ctx,false);
         assert!(ui.pending.is_some()&&!ui.can_check()&&installer.exists());
-        assert!(ui.status.contains("保存"));
+        assert!(ui.status.contains("编辑"));
     }
     #[cfg(windows)]
     #[test] fn live_public_release_download(){
