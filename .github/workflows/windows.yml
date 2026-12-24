@@ -6,6 +6,8 @@ on:
       - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'build.rs'
+      - 'assets/**'
       - 'installer/**'
       - '.github/workflows/windows.yml'
   workflow_dispatch:
@@ -26,7 +28,7 @@ jobs:
         shell: pwsh
         run: |
           rustup target add x86_64-pc-windows-msvc
-          cargo test --locked --target x86_64-pc-windows-msvc
+          cargo test --locked --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -41,35 +43,62 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/rust-todo.exe).Path
           $output = (Resolve-Path dist).Path
-          & $nsis "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
+          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.0.1" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path dist/RustTodo-Setup-x64.exe)) { throw "Installer missing" }
-      - name: Verify silent install and uninstall
+      - name: Verify upgrade, icon, shortcut cleanup and uninstall
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          New-Item -ItemType Directory -Force prior | Out-Null
+          gh release download v1.0.0 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p = Start-Process -FilePath (Resolve-Path prior/RustTodo-Setup-x64.exe) -ArgumentList '/S' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Previous installer failed" }
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Rust Todo'
+          if (!(Test-Path "$menu\Rust Todo.lnk")) { throw "Previous shortcut missing" }
+          $dataDir = Join-Path $env:LOCALAPPDATA 'RustTodo'
+          New-Item -ItemType Directory -Force $dataDir | Out-Null
+          $dataFile=Join-Path $dataDir 'tasks.json'
+          '{"schema_version":1,"next_id":1,"tasks":[]}' | Set-Content -Encoding ascii $dataFile
+          $before = (Get-FileHash $dataFile).Hash
           $p = Start-Process -FilePath (Resolve-Path dist/RustTodo-Setup-x64.exe) -ArgumentList '/S' -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\RustTodo'
           if (!(Test-Path "$dir\rust-todo.exe")) { throw "Installed application missing" }
+          if ((Get-FileHash $dataFile).Hash -ne $before) { throw "Upgrade changed local task data" }
+          $links = @(Get-ChildItem -LiteralPath $menu -Filter '*.lnk')
+          if ($links.Count -ne 1 -or $links[0].Name -ne 'Rust Todo.lnk') { throw "Legacy shortcut not removed: $($links.Name -join ', ')" }
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinIconCheck {
+              [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+              public static extern uint ExtractIconEx(string file, int index, IntPtr large, IntPtr small, uint count);
+          }
+          '@
+          if ([WinIconCheck]::ExtractIconEx("$dir\rust-todo.exe",-1,[IntPtr]::Zero,[IntPtr]::Zero,0) -lt 1) { throw "Application icon resource missing" }
           if ((Get-FileHash "$dir\rust-todo.exe").Hash -ne (Get-FileHash target/x86_64-pc-windows-msvc/release/rust-todo.exe).Hash) { throw "Installed binary hash differs" }
           $p = Start-Process -FilePath "$dir\Uninstall.exe" -ArgumentList '/S' -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Uninstall failed" }
           Start-Sleep -Seconds 2
           if (Test-Path "$dir\rust-todo.exe") { throw "Uninstall did not remove app" }
+          if ((Get-FileHash $dataFile).Hash -ne $before) { throw "Uninstall changed local task data" }
           (Get-FileHash dist/RustTodo-Setup-x64.exe -Algorithm SHA256).Hash.ToLower() + '  RustTodo-Setup-x64.exe' | Set-Content -Encoding ascii dist/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: RustTodo-Windows-x64
           path: dist/*
-      - name: Publish initial release
+      - name: Publish v1.0.1 release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v1.0.0 --repo "$env:GITHUB_REPOSITORY" 2>$null
+          gh release view v1.0.1 --repo "$env:GITHUB_REPOSITORY" 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "v1.0.0 already exists; preserving published installer"
+            Write-Host "v1.0.1 already exists; preserving published installer"
             exit 0
           }
-          gh release create v1.0.0 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.0.0' --notes 'Windows x64 installer. Local task storage. No cloud account required.'
+          gh release create v1.0.1 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.0.1' --notes 'Fixes installer shortcut Chinese encoding, adds a high-resolution application icon and multi-select status filtering. In-place upgrade preserves local tasks.'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

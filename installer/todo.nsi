@@ -1,8 +1,9 @@
+﻿# -*- coding: utf-8 -*-
 Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !ifndef APP_VERSION
-  !define APP_VERSION "1.0.0"
+  !define APP_VERSION "1.0.1"
 !endif
 !ifndef APP_EXE
   !define APP_EXE "..\target\release\rust-todo.exe"
@@ -11,6 +12,8 @@ Unicode true
   !define OUTPUT_DIR "..\dist"
 !endif
 Name "Rust Todo"
+!define MUI_ICON "..\assets\todo.ico"
+!define MUI_UNICON "..\assets\todo.ico"
 OutFile "${OUTPUT_DIR}\RustTodo-Setup-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\RustTodo"
 RequestExecutionLevel user
@@ -44,7 +47,8 @@ Section "Rust Todo" Main
  WriteUninstaller "$INSTDIR\Uninstall.exe"
  CreateDirectory "$SMPROGRAMS\Rust Todo"
  CreateShortCut "$SMPROGRAMS\Rust Todo\Rust Todo.lnk" "$INSTDIR\rust-todo.exe"
- CreateShortCut "$SMPROGRAMS\Rust Todo\卸载 Rust Todo.lnk" "$INSTDIR\Uninstall.exe"
+ ; Remove the legacy uninstall shortcut, including a name mangled by the v1.0.0 ANSI parser.
+ Delete "$SMPROGRAMS\Rust Todo\* Rust Todo.lnk"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustTodo" "DisplayName" "Rust Todo"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustTodo" "DisplayVersion" "${APP_VERSION}"
  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustTodo" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
@@ -57,7 +61,7 @@ Section "Uninstall"
  Delete "$INSTDIR\rust-todo.exe"
  Delete "$INSTDIR\Uninstall.exe"
  Delete "$SMPROGRAMS\Rust Todo\Rust Todo.lnk"
- Delete "$SMPROGRAMS\Rust Todo\卸载 Rust Todo.lnk"
+ Delete "$SMPROGRAMS\Rust Todo\* Rust Todo.lnk"
  RMDir "$SMPROGRAMS\Rust Todo"
  RMDir "$INSTDIR"
  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustTodo"

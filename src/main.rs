@@ -34,13 +34,13 @@ impl Draft{
  fn dirty(&self)->bool{self.task!=self.original||self.due!=self.original_due}
 }
 struct TodoApp {
- db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:Option<Status>, priority_filter:Option<Priority>, sort:Sort, search:String, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool
+ db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:StatusFilter, priority_filter:Option<Priority>, sort:Sort, search:String, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool
 }
 impl TodoApp {
  fn new(cc:&eframe::CreationContext<'_>)->Self{
     let font_ok=configure(&cc.egui_ctx);
     let path=data_path();let (db,message,load_failed)=match Database::load(&path){Ok(db)=>(db,"本地存储 · 已就绪".into(),false),Err(e)=>(Database::default(),e,true)};
-    Self{db,path,draft:None,view:View::All,status_filter:None,priority_filter:None,sort:Sort::Due,search:String::new(),message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok}
+    Self{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,search:String::new(),message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok}
  }
  fn error(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=true}
  fn okay(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=false}
@@ -86,7 +86,7 @@ impl TodoApp {
     if active||response.hovered(){p.rect_filled(r,5.,if active{Color32::from_rgb(229,237,255)}else{Color32::from_rgb(235,239,245)});}
     if active{p.rect_filled(Rect::from_min_size(r.min+Vec2::new(0.,6.),Vec2::new(3.,22.)),1.,BLUE);}
     p.circle_filled(r.left_center()+Vec2::new(15.,0.),4.,view.accent());p.text(r.left_center()+Vec2::new(28.,0.),Align2::LEFT_CENTER,view.label(),FontId::proportional(14.),if active{BLUE}else{TEXT});p.text(r.right_center()-Vec2::new(10.,0.),Align2::RIGHT_CENTER,count,FontId::proportional(12.),MUTED);
-    if response.clicked(){self.view=view;self.status_filter=None;self.priority_filter=None;}
+    if response.clicked(){self.view=view;self.status_filter=StatusFilter::default();self.priority_filter=None;}
  }
  fn detail(&mut self,ctx:&Context){
     if self.draft.is_none(){return}
@@ -129,11 +129,11 @@ impl TodoApp {
        });
       });ui.add_space(10.);ui.separator();ui.add_space(7.);
       ui.horizontal_wrapped(|ui|{
-        ComboBox::from_id_salt("status-filter").width(100.).selected_text(self.status_filter.map(Status::label).unwrap_or("全部状态")).show_ui(ui,|ui|{ui.selectable_value(&mut self.status_filter,None,"全部状态");for s in Status::ALL{ui.selectable_value(&mut self.status_filter,Some(s),s.label());}});
+        ComboBox::from_id_salt("status-filter").width(120.).selected_text(self.status_filter.label()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui,|ui|{let mut all=self.status_filter.all();if ui.checkbox(&mut all,"全部状态").changed(){self.status_filter.set_all(all);}ui.separator();for s in Status::ALL{ui.checkbox(self.status_filter.selected_mut(s),s.label());}});
         ComboBox::from_id_salt("priority-filter").width(100.).selected_text(self.priority_filter.map(Priority::label).unwrap_or("全部优先级")).show_ui(ui,|ui|{ui.selectable_value(&mut self.priority_filter,None,"全部优先级");for p in Priority::ALL{ui.selectable_value(&mut self.priority_filter,Some(p),p.label());}});
         ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ComboBox::from_id_salt("sort").width(104.).selected_text(self.sort.label()).show_ui(ui,|ui|{for s in [Sort::Due,Sort::Priority,Sort::Newest]{ui.selectable_value(&mut self.sort,s,s.label());}});});
       });ui.add_space(8.);
-      let q=self.search.trim().to_lowercase();let mut rows:Vec<Task>=self.db.tasks.iter().filter(|t|self.view.matches(t,now)&&self.status_filter.is_none_or(|s|t.status==s)&&self.priority_filter.is_none_or(|p|t.priority==p)&&(q.is_empty()||t.title.to_lowercase().contains(&q)||t.description.to_lowercase().contains(&q))).cloned().collect();
+      let q=self.search.trim().to_lowercase();let mut rows:Vec<Task>=self.db.tasks.iter().filter(|t|self.view.matches(t,now)&&self.status_filter.matches(t.status)&&self.priority_filter.is_none_or(|p|t.priority==p)&&(q.is_empty()||t.title.to_lowercase().contains(&q)||t.description.to_lowercase().contains(&q))).cloned().collect();
       rows.sort_by(|a,b|{let done=(a.status==Status::Done).cmp(&(b.status==Status::Done));if done!=std::cmp::Ordering::Equal {return done}match self.sort{Sort::Due=>a.due.as_deref().unwrap_or("9999").cmp(b.due.as_deref().unwrap_or("9999")).then(a.priority.cmp(&b.priority)),Sort::Priority=>a.priority.cmp(&b.priority).then(a.due.as_deref().unwrap_or("9999").cmp(b.due.as_deref().unwrap_or("9999"))),Sort::Newest=>b.created_at.cmp(&a.created_at)}.then(a.id.cmp(&b.id))});
       let w=ui.available_width();let widths=columns(w);
       let (r,_)=ui.allocate_exact_size(Vec2::new(w,29.),Sense::hover());let p=ui.painter();p.rect_filled(r,2.,Color32::from_rgb(247,248,250));
@@ -146,15 +146,15 @@ impl TodoApp {
           let p=ui.painter();if active||response.hovered(){p.rect_filled(r,3.,if active{Color32::from_rgb(238,244,255)}else{Color32::from_rgb(246,248,251)});}
           if active{p.rect_filled(Rect::from_min_size(r.min,Vec2::new(3.,r.height())),0.,BLUE);}
           let cx=r.left_center()+Vec2::new(16.,0.);
-          if task.status==Status::Done {p.circle_filled(cx,7.,color(Status::Done).0);p.line_segment([cx+Vec2::new(-3.,0.),cx+Vec2::new(-1.,3.)],Stroke::new(1.5,Color32::WHITE));p.line_segment([cx+Vec2::new(-1.,3.),cx+Vec2::new(4.,-3.)],Stroke::new(1.5,Color32::WHITE));}
-          else{p.circle_stroke(cx,7.,Stroke::new(1.2,MUTED));}
+          if task.status==Status::Done {p.circle_filled(cx,7.,color(Status::Done).0);p.line_segment([cx+Vec2::new(-3.,0.),cx+Vec2::new(-1.,3.)],Stroke::new(1.5_f32,Color32::WHITE));p.line_segment([cx+Vec2::new(-1.,3.),cx+Vec2::new(4.,-3.)],Stroke::new(1.5_f32,Color32::WHITE));}
+          else{p.circle_stroke(cx,7.,Stroke::new(1.2_f32,MUTED));}
           let title_rect=Rect::from_min_max(r.min+Vec2::new(32.,0.),egui::pos2(r.left()+cols.0-8.,r.bottom()));
           let tp=p.with_clip_rect(title_rect);
           tp.text(title_rect.left_center(),Align2::LEFT_CENTER,&task.title,FontId::proportional(14.),if task.status==Status::Done{MUTED}else{TEXT});
           let (fg,bg)=color(task.status);let badge=Rect::from_min_size(egui::pos2(r.left()+cols.0,r.center().y-11.),Vec2::new(if task.status==Status::Doing||task.status==Status::Done{68.}else{54.},22.));p.rect_filled(badge,4.,bg);p.circle_filled(badge.left_center()+Vec2::new(9.,0.),3.,fg);p.text(badge.left_center()+Vec2::new(17.,0.),Align2::LEFT_CENTER,task.status.label(),FontId::proportional(12.),fg);
           p.circle_filled(r.left_center()+Vec2::new(cols.1+3.,0.),3.5,pcolor(task.priority));p.text(r.left_center()+Vec2::new(cols.1+14.,0.),Align2::LEFT_CENTER,task.priority.label(),FontId::proportional(12.),pcolor(task.priority));
           p.text(r.left_center()+Vec2::new(cols.2,0.),Align2::LEFT_CENTER,task.due_label(now),FontId::proportional(12.),if task.overdue(now){RED}else{MUTED});
-          p.line_segment([egui::pos2(r.left()+10.,r.bottom()),r.right_bottom()],Stroke::new(1.,LINE));
+          p.line_segment([egui::pos2(r.left()+10.,r.bottom()),r.right_bottom()],Stroke::new(1_f32,LINE));
           if response.clicked(){if response.interact_pointer_pos().is_some_and(|pos|(pos-cx).length()<13.){toggle=Some(task.id)}else{selected=Some(task.id)}}
           response.on_hover_text(&task.title);
         }
@@ -170,7 +170,7 @@ impl TodoApp {
 fn label(ui:&mut egui::Ui,s:&str){ui.label(RichText::new(s).size(12.).strong().color(MUTED));}
 fn columns(w:f32)->(f32,f32,f32){let due=(w-120.).max(220.);(due-150.,due-70.,due)}
 fn configure(ctx:&Context)->bool {
- let mut style=(*ctx.style()).clone();style.visuals=egui::Visuals::light();style.visuals.override_text_color=Some(TEXT);style.visuals.window_fill=Color32::WHITE;style.visuals.panel_fill=Color32::WHITE;style.visuals.selection.bg_fill=Color32::from_rgb(229,237,255);style.visuals.selection.stroke=Stroke::new(1.,BLUE);style.spacing.item_spacing=Vec2::new(8.,5.);style.spacing.interact_size=Vec2::new(40.,28.);ctx.set_style(style);
+ let mut style=(*ctx.style()).clone();style.visuals=egui::Visuals::light();style.visuals.override_text_color=Some(TEXT);style.visuals.window_fill=Color32::WHITE;style.visuals.panel_fill=Color32::WHITE;style.visuals.selection.bg_fill=Color32::from_rgb(229,237,255);style.visuals.selection.stroke=Stroke::new(1_f32,BLUE);style.spacing.item_spacing=Vec2::new(8.,5.);style.spacing.interact_size=Vec2::new(40.,28.);ctx.set_style(style);
  let windows=std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from("C:/Windows"));
  let candidates=[(windows.join("Fonts/msyh.ttc"),0),(windows.join("Fonts/simsun.ttc"),0),(PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),2)];
  for (p,index) in candidates { if let Ok(bytes)=std::fs::read(p){let mut fonts=egui::FontDefinitions::default();let mut cjk=FontData::from_owned(bytes);cjk.index=index;fonts.font_data.insert("cjk".into(),Arc::new(cjk));for family in [FontFamily::Proportional,FontFamily::Monospace]{fonts.families.entry(family).or_default().push("cjk".into());}ctx.set_fonts(fonts);return true} }
@@ -203,6 +203,12 @@ impl eframe::App for TodoApp{
  }
 }
 fn main()->eframe::Result<()>{
- let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1260.,750.]).with_min_inner_size([995.,650.]),..Default::default()};
+ let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/todo.png")).expect("embedded Todo icon");
+ let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1260.,750.]).with_min_inner_size([995.,650.]).with_icon(icon),..Default::default()};
  eframe::run_native("Todo · 任务管理",opts,Box::new(|cc|Ok(Box::new(TodoApp::new(cc)))))
+}
+
+#[cfg(test)]
+mod icon_tests {
+ #[test] fn embedded_icon_decodes(){let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/todo.png")).unwrap();assert_eq!((icon.width,icon.height),(256,256));assert_eq!(icon.rgba.len(),256*256*4);assert_eq!(icon.rgba[3],0); }
 }
