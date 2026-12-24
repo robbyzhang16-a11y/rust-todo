@@ -164,7 +164,7 @@ impl TodoApp {
         });
       }else{
         ui.horizontal_wrapped(|ui|{status_controls(ui,&mut self.status_filter);});
-        ui.with_layout(Layout::right_to_left(Align::Center),|ui|{search_field(ui,&mut self.search);});
+        ui.horizontal(|ui|{ui.with_layout(Layout::right_to_left(Align::Center),|ui|{search_field(ui,&mut self.search);});});
       }
       ui.add_space(21.);
       let q=self.search.trim().to_lowercase();let mut rows:Vec<Task>=self.db.tasks.iter().filter(|t|self.view.matches(t,now)&&self.status_filter.matches(t.status)&&self.priority_filter.is_none_or(|p|t.priority==p)&&(q.is_empty()||t.title.to_lowercase().contains(&q)||t.description.to_lowercase().contains(&q))).cloned().collect();
@@ -433,6 +433,15 @@ mod visual_tests {
      let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
      let output=ctx.run(raw,|ctx|{app.detail(ctx);app.main_panel(ctx,Local::now());});
      assert!(!output.shapes.is_empty());
+     fn visible_text(shape:&egui::Shape,clip:Rect,needle:&str)->bool{
+       match shape{
+         egui::Shape::Text(t)=>t.galley.text()==needle && clip.contains(t.pos+Vec2::new(2.,2.)),
+         egui::Shape::Vec(shapes)=>shapes.iter().any(|s|visible_text(s,clip,needle)),
+         _=>false,
+       }
+     }
+     assert!(output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"任务列表")),"task list header must be visible at {size:?}");
+     assert!(output.shapes.iter().any(|s|visible_text(&s.shape,s.clip_rect,"待办任务示例")),"task rows must remain visible at {size:?}");
      let primitives=ctx.tessellate(output.shapes,output.pixels_per_point);
      assert!(!primitives.is_empty());
      assert_eq!(app.db.tasks.len(),4);
