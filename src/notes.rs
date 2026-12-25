@@ -1,0 +1,431 @@
+use super::{action_button, heading, quiet_button, BLUE, BG, HOVER, LINE, MUTED, RED, SELECT_ROW, TEXT, AUTO_SAVE_DELAY};
+use chrono::{DateTime, Local, Utc};
+use eframe::egui::{self, Align, Align2, Color32, Context, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit, Vec2};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, fs, io::{self, Write}, path::{Path, PathBuf}, time::Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Note {
+    id: u64,
+    title: String,
+    body: String,
+    updated_at: DateTime<Utc>,
+}
+impl Note {
+    fn name(&self) -> &str { if self.title.trim().is_empty() { "未命名笔记" } else { &self.title } }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NoteDb {
+    schema_version: u32,
+    next_id: u64,
+    notes: Vec<Note>,
+    #[serde(default)]
+    tabs: Vec<u64>,
+    #[serde(default)]
+    active: Option<u64>,
+}
+impl Default for NoteDb {
+    fn default() -> Self { Self { schema_version: 1, next_id: 1, notes: vec![], tabs: vec![], active: None } }
+}
+impl NoteDb {
+    fn load(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("笔记读取失败：{e}")),
+        };
+        let mut db: Self = serde_json::from_slice(&bytes).map_err(|e| format!("笔记读取失败：{e}"))?;
+        let mut ids = HashSet::new();
+        if db.schema_version != 1 || db.next_id == 0 || db.notes.iter().any(|n| n.id == 0 || n.id >= db.next_id || !ids.insert(n.id)) {
+            return Err("笔记文件版本或 ID 异常，请保留原文件。".into());
+        }
+        let mut seen = HashSet::new();
+        db.tabs.retain(|id| ids.contains(id) && seen.insert(*id));
+        if db.active.is_some_and(|id| !db.tabs.contains(&id)) { db.active = None; }
+        Ok(db)
+    }
+    fn save(&self, path: &Path) -> Result<(), String> {
+        let parent = path.parent().ok_or("无效的笔记目录")?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), self).map_err(|e| e.to_string())?;
+        temp.flush().map_err(|e| e.to_string())?;
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp.persist(path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+pub struct NoteWorkspace {
+    db: NoteDb,
+    path: PathBuf,
+    next_save: Option<Instant>,
+    dirty: bool,
+    error: Option<String>,
+    load_failed: bool,
+    confirm_delete: Option<u64>,
+    focus_title: bool,
+    scroll_active: bool,
+}
+impl NoteWorkspace {
+    pub fn load(path: PathBuf) -> Self {
+        match NoteDb::load(&path) {
+            Ok(db) => Self { db, path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_title: false, scroll_active: true },
+            Err(e) => Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: Some(e), load_failed: true, confirm_delete: None, focus_title: false, scroll_active: false },
+        }
+    }
+    #[cfg(test)]
+    pub fn empty(path: PathBuf) -> Self {
+        Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_title: false, scroll_active: false }
+    }
+    fn mark_dirty(&mut self, now: Instant) {
+        self.dirty = true;
+        self.next_save = Some(now + AUTO_SAVE_DELAY);
+        self.error = None;
+    }
+    pub fn flush(&mut self) -> bool {
+        if !self.dirty { return true; }
+        if self.load_failed { return false; }
+        self.next_save = None;
+        match self.db.save(&self.path) {
+            Ok(()) => { self.dirty = false; self.error = None; true }
+            Err(e) => { self.error = Some(format!("笔记保存失败：{e}")); false }
+        }
+    }
+    pub fn auto_save(&mut self, ctx: &Context, now: Instant) {
+        if let Some(at) = self.next_save {
+            if now >= at { self.flush(); ctx.request_repaint(); }
+            else { ctx.request_repaint_after(at - now); }
+        }
+    }
+    pub fn can_restart(&self) -> bool { !self.dirty && self.confirm_delete.is_none() }
+    pub fn can_leave(&mut self) -> bool { self.confirm_delete.is_none() && self.flush() }
+    // Save the outgoing editor first. Tab metadata is persisted too, so restart
+    // (including in-app upgrades) restores the opened notes and active tab.
+    fn navigate(&mut self, id: Option<u64>) {
+        if self.confirm_delete.is_some() || !self.flush() || self.db.active == id { return; }
+        if let Some(id) = id {
+            if !self.db.notes.iter().any(|n| n.id == id) { return; }
+            if !self.db.tabs.contains(&id) { self.db.tabs.push(id); }
+            self.scroll_active = true;
+        }
+        self.db.active = id;
+        self.focus_title = false;
+        self.mark_dirty(Instant::now());
+        self.flush();
+    }
+    pub fn new_note(&mut self) {
+        if self.load_failed || self.confirm_delete.is_some() || !self.flush() { return; }
+        let id = self.db.next_id;
+        let Some(next_id) = id.checked_add(1) else { self.error = Some("笔记 ID 已达上限".into()); return; };
+        self.db.next_id = next_id;
+        self.db.notes.push(Note { id, title: String::new(), body: String::new(), updated_at: Utc::now() });
+        self.db.tabs.push(id);
+        self.db.active = Some(id);
+        self.focus_title = true;
+        self.scroll_active = true;
+        self.mark_dirty(Instant::now());
+        self.flush();
+    }
+    fn remove_tab(db: &mut NoteDb, id: u64) {
+        let Some(index) = db.tabs.iter().position(|&t| t == id) else { return; };
+        db.tabs.remove(index);
+        if db.active == Some(id) {
+            db.active = db.tabs.get(index).or_else(|| db.tabs.last()).copied();
+        }
+    }
+    fn close_tab(&mut self, id: u64) {
+        if self.confirm_delete.is_some() || !self.flush() { return; }
+        if !self.db.tabs.contains(&id) { return; }
+        Self::remove_tab(&mut self.db, id);
+        self.focus_title = false;
+        self.scroll_active = true;
+        self.mark_dirty(Instant::now());
+        self.flush();
+    }
+    fn delete(&mut self, id: u64) {
+        if self.load_failed || !self.flush() { return; }
+        let mut next = self.db.clone();
+        Self::remove_tab(&mut next, id);
+        next.notes.retain(|n| n.id != id);
+        match next.save(&self.path) {
+            Ok(()) => { self.db = next; self.confirm_delete = None; self.error = None; self.scroll_active = true; }
+            Err(e) => { self.error = Some(format!("删除笔记失败：{e}")); self.confirm_delete = None; }
+        }
+    }
+    fn edit_changed(&mut self, id: u64, now: Instant) {
+        if let Some(n) = self.db.notes.iter_mut().find(|n| n.id == id) {
+            n.updated_at = Utc::now();
+            self.mark_dirty(now);
+        }
+    }
+
+    pub fn show(&mut self, ctx: &Context) {
+        let mut select = None::<Option<u64>>;
+        let mut close = None;
+        let mut create = false;
+        egui::TopBottomPanel::top("note-tabs")
+            .frame(Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(12,8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if tab(ui, "全部笔记", self.db.active.is_none(), 106., false).0.clicked() { select = Some(None); }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        create = ui.add_enabled(!self.load_failed, action_button("＋ 新建笔记").min_size(Vec2::new(108.,32.))).clicked();
+                        let width = ui.available_width();
+                        egui::ScrollArea::horizontal().id_salt("note-tab-scroll").auto_shrink([false,true]).max_width(width).max_height(38.).show(ui, |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                                for id in self.db.tabs.iter().copied() {
+                                    if let Some(n) = self.db.notes.iter().find(|n| n.id == id) {
+                                        let active = self.db.active == Some(id);
+                                        ui.push_id(id, |ui| {
+                                            let (response, x) = tab(ui, n.name(), active, 168., true);
+                                            if response.clicked() { select = Some(Some(id)); }
+                                            if x.is_some_and(|r| r.clicked()) { close = Some(id); }
+                                            if active && self.scroll_active { response.scroll_to_me(Some(Align::Center)); }
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+            });
+        self.scroll_active = false;
+        if create { self.new_note(); }
+        else if let Some(id) = close { self.close_tab(id); }
+        else if let Some(id) = select { self.navigate(id); }
+
+        egui::CentralPanel::default().frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(28,22))).show(ctx, |ui| {
+            if self.db.active.is_some() { self.editor(ui); }
+            else { self.list(ui); }
+        });
+        if let Some(id) = self.confirm_delete {
+            egui::Window::new("确认删除笔记").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                ui.label("确定删除这篇笔记？关闭标签页不需要删除笔记。");
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() { self.confirm_delete = None; }
+                    if ui.button(RichText::new("删除").color(RED)).clicked() { self.delete(id); }
+                });
+            });
+        }
+    }
+    fn footer(&mut self, ui: &mut egui::Ui, editing: bool) {
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                if editing {
+                    if ui.add_enabled(!self.load_failed, quiet_button("删除笔记")).clicked() { self.confirm_delete = self.db.active; }
+                } else {
+                    ui.label(RichText::new(format!("{} 篇笔记", self.db.notes.len())).size(12.).color(MUTED));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(error) = &self.error {
+                        if self.dirty && ui.add(quiet_button("重试")).clicked() { self.flush(); }
+                        else { ui.label(RichText::new(error).size(12.).color(RED)); }
+                    } else {
+                        ui.label(RichText::new(if self.dirty { "自动保存中…" } else if editing { "已自动保存" } else { "本地存储 · 已就绪" }).size(12.).color(MUTED));
+                    }
+                });
+            });
+            ui.separator();
+        });
+    }
+    fn list(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("全部笔记").font(heading(20.)).color(TEXT));
+            ui.label(RichText::new(format!("{} 项", self.db.notes.len())).size(12.).color(MUTED));
+        });
+        ui.separator();
+        let width = ui.available_width();
+        let title_width = width * 0.31;
+        let date_x = (width - 146.).max(title_width + 40.);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(width,32.),Sense::hover());
+        for (x,label) in [(12.,"笔记标题"),(title_width,"内容摘要"),(date_x,"最后编辑")] {
+            ui.painter().text(r.left_center()+Vec2::new(x,0.),Align2::LEFT_CENTER,label,FontId::proportional(12.),MUTED);
+        }
+        ui.separator();
+        let mut selected = None;
+        let mut notes: Vec<_> = self.db.notes.iter().collect();
+        notes.sort_by(|a,b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)));
+        egui::ScrollArea::vertical().id_salt("all-notes").auto_shrink([false,true]).max_height((ui.available_height()-50.).max(100.)).show(ui, |ui| {
+            if notes.is_empty() {
+                ui.add_space(54.);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(if self.load_failed { "暂时无法读取笔记" } else { "还没有笔记" }).font(heading(17.)).color(TEXT));
+                    if !self.load_failed { ui.label(RichText::new("点击上方新建笔记，开始记录。").color(MUTED)); }
+                });
+            }
+            for note in notes {
+                let (r,response) = ui.allocate_exact_size(Vec2::new(ui.available_width(),50.),Sense::click());
+                let p = ui.painter();
+                if response.hovered() { p.rect_filled(r,5.,HOVER); }
+                p.line_segment([r.left_bottom(),r.right_bottom()],Stroke::new(1_f32,LINE));
+                let title_rect = Rect::from_min_max(r.min+Vec2::new(12.,0.),egui::pos2(r.left()+title_width-12.,r.bottom()));
+                p.with_clip_rect(title_rect).text(title_rect.left_center(),Align2::LEFT_CENTER,note.name(),heading(14.),TEXT);
+                let preview_rect = Rect::from_min_max(r.min+Vec2::new(title_width,0.),egui::pos2(r.left()+date_x-12.,r.bottom()));
+                let preview: String = note.body.chars().take(180).map(|c|if c.is_whitespace(){' '}else{c}).collect();
+                p.with_clip_rect(preview_rect).text(preview_rect.left_center(),Align2::LEFT_CENTER,preview,FontId::proportional(13.),MUTED);
+                let time = note.updated_at.with_timezone(&Local).format("%m-%d %H:%M").to_string();
+                p.text(r.left_center()+Vec2::new(date_x,0.),Align2::LEFT_CENTER,time,FontId::proportional(12.),MUTED);
+                if response.clicked() { selected = Some(note.id); }
+                response.on_hover_text(note.name());
+            }
+        });
+        if let Some(id) = selected { self.navigate(Some(id)); }
+        self.footer(ui, false);
+    }
+    fn editor(&mut self, ui: &mut egui::Ui) {
+        let id = self.db.active.unwrap();
+        let Some(n) = self.db.notes.iter_mut().find(|n| n.id == id) else { self.db.active = None; return; };
+        let width = ui.available_width().min(1040.);
+        let space = ((ui.available_width()-width)*0.5).max(0.);
+        let height = (ui.available_height()-48.).max(140.);
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.add_space(space);
+            ui.allocate_ui_with_layout(Vec2::new(width,height),Layout::top_down(Align::Min),|ui| {
+                ui.set_width(width);
+                ui.add_space(4.);
+                let title = ui.add(TextEdit::singleline(&mut n.title).id_salt(("note-title",id)).desired_width(width).font(heading(26.)).frame(false).margin(egui::Margin::ZERO).hint_text("未命名笔记"));
+                if self.focus_title { title.request_focus(); self.focus_title = false; }
+                changed |= title.changed();
+                ui.label(RichText::new(format!("最后编辑：{}",n.updated_at.with_timezone(&Local).format("%Y-%m-%d %H:%M"))).size(12.).color(MUTED));
+                ui.add_space(9.);
+                ui.separator();
+                ui.add_space(9.);
+                let height = (ui.available_height()-8.).max(90.);
+                egui::ScrollArea::vertical().id_salt(("note-body-scroll",id)).auto_shrink([false,false]).max_height(height).show(ui,|ui|{
+                    ui.set_min_height(height);
+                    let body = ui.add(TextEdit::multiline(&mut n.body).id_salt(("note-body",id)).font(FontId::proportional(15.)).desired_width(ui.available_width()).desired_rows((height/20.).max(4.) as usize).frame(false).margin(egui::Margin::symmetric(3,5)).hint_text("在这里输入笔记…"));
+                    changed |= body.changed();
+                });
+            });
+        });
+        if changed { self.edit_changed(id, Instant::now()); }
+        self.footer(ui, true);
+    }
+}
+
+fn tab(ui: &mut egui::Ui, title: &str, active: bool, width: f32, closable: bool) -> (egui::Response, Option<egui::Response>) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width,32.),Sense::hover());
+    let close_width = if closable { 29. } else { 0. };
+    let title_rect = Rect::from_min_max(r.min, r.max-Vec2::new(close_width,0.));
+    let response = ui.interact(title_rect,ui.id().with(("tab",title)),Sense::click());
+    let close = closable.then(|| ui.interact(Rect::from_min_max(title_rect.right_top(),r.max),ui.id().with("close-tab"),Sense::click()));
+    let p = ui.painter();
+    if active || response.hovered() || close.as_ref().is_some_and(|r|r.hovered()) {
+        p.rect_filled(r,5.,if active { SELECT_ROW } else { HOVER });
+    }
+    if active { p.line_segment([r.left_top()+Vec2::new(5.,1.),r.right_top()+Vec2::new(-5.,1.)],Stroke::new(2_f32,BLUE)); }
+    let clip = title_rect.shrink2(Vec2::new(9.,0.));
+    p.with_clip_rect(clip).text(clip.left_center(),Align2::LEFT_CENTER,title,if active {heading(13.)} else {FontId::proportional(13.)},if active {BLUE}else{TEXT});
+    if let Some(c) = &close {
+        let center = c.rect.center();
+        let stroke = Stroke::new(1.2_f32, if c.hovered(){TEXT}else{MUTED});
+        p.line_segment([center+Vec2::new(-3.,-3.),center+Vec2::new(3.,3.)],stroke);
+        p.line_segment([center+Vec2::new(-3.,3.),center+Vec2::new(3.,-3.)],stroke);
+    }
+    (response.on_hover_text(title),close.map(|r|r.on_hover_text("关闭标签页")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn autosave_plain_text_and_tab_lifecycle() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("notes.json");
+        let mut ws=NoteWorkspace::load(path.clone()); let ctx=Context::default();
+        ws.new_note();let first=ws.db.active.unwrap();
+        ws.db.notes[0].title="接口记录".into();ws.db.notes[0].body="# literal\n  **原文**\n".into();
+        let now=Instant::now();ws.edit_changed(first,now);
+        ws.auto_save(&ctx,now);assert_eq!(NoteDb::load(&path).unwrap().notes[0].body,"");
+        ws.auto_save(&ctx,now+AUTO_SAVE_DELAY);assert_eq!(NoteDb::load(&path).unwrap().notes[0].body,"# literal\n  **原文**\n");
+        ws.new_note();let second=ws.db.active.unwrap();assert_ne!(first,second);
+        ws.db.notes[1].body="第二篇".into();ws.edit_changed(second,Instant::now());
+        ws.navigate(Some(first));assert_eq!(NoteDb::load(&path).unwrap().notes[1].body,"第二篇");
+        ws.navigate(Some(second));assert_eq!(ws.db.tabs,vec![first,second]);
+        ws.close_tab(second);assert_eq!(NoteDb::load(&path).unwrap().notes.len(),2);
+        assert_eq!(ws.db.active,Some(first));
+        ws.navigate(None);assert_eq!(ws.db.active,None);
+        ws.navigate(Some(second));assert_eq!(ws.db.tabs,vec![first,second]);
+        let mut reopened=NoteWorkspace::load(path.clone());assert_eq!(reopened.db.active,Some(second));assert_eq!(reopened.db.tabs,vec![first,second]);
+        reopened.delete(second);assert_eq!(NoteDb::load(&path).unwrap().notes.len(),1);
+        assert_eq!(reopened.db.active,Some(first));assert!(reopened.can_restart());
+    }
+    #[test]
+    fn failed_write_keeps_editor_and_blocks_exit_until_retry() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("notes.json");
+        let mut ws=NoteWorkspace::load(path.clone());ws.new_note();let id=ws.db.active.unwrap();
+        ws.db.notes[0].body="不能丢失".into();ws.edit_changed(id,Instant::now());
+        let file=dir.path().join("file");fs::write(&file,"keep").unwrap();ws.path=file.join("notes.json");
+        ws.close_tab(id);assert_eq!(ws.db.active,Some(id));assert!(!ws.can_restart());assert!(ws.error.is_some());
+        ws.path=path.clone();assert!(ws.flush());ws.close_tab(id);assert_eq!(NoteDb::load(&path).unwrap().notes[0].body,"不能丢失");
+        assert_eq!(fs::read_to_string(file).unwrap(),"keep");
+    }
+    #[test]
+    fn corrupt_notes_never_overwrite_original_and_task_file_untouched() {
+        let dir=tempfile::tempdir().unwrap();let p=dir.path().join("notes.json");let task=dir.path().join("tasks.json");
+        fs::write(&p,"bad").unwrap();fs::write(&task,"legacy-task-data").unwrap();let mut ws=NoteWorkspace::load(p.clone());
+        assert!(ws.load_failed);ws.new_note();assert!(ws.db.notes.is_empty());assert_eq!(fs::read_to_string(&p).unwrap(),"bad");assert_eq!(fs::read_to_string(task).unwrap(),"legacy-task-data");
+    }
+    #[test]
+    fn ui_click_new_type_title_and_switch_tab() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("notes.json");
+        let mut ws=NoteWorkspace::load(path.clone());let ctx=Context::default();
+        super::super::configure(&ctx);
+        let size=Vec2::new(1200.,760.);
+        let frame=|ws:&mut NoteWorkspace,events:Vec<egui::Event>|ctx.run(egui::RawInput{
+            screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),events,..Default::default()
+        },|ctx|ws.show(ctx));
+        fn find(shape:&egui::Shape,needle:&str)->Option<egui::Pos2>{
+            match shape{
+                egui::Shape::Text(t) if t.galley.text()==needle=>Some(t.pos+t.galley.rect.size()*0.5),
+                egui::Shape::Vec(v)=>v.iter().find_map(|s|find(s,needle)),
+                _=>None
+            }
+        }
+        let locate=|out:&egui::FullOutput,needle:&str|out.shapes.iter().find_map(|s|find(&s.shape,needle)).unwrap_or_else(||panic!("missing UI text: {needle}"));
+        let click=|ws:&mut NoteWorkspace,pos:egui::Pos2|{
+            for pressed in [true,false] {
+                frame(ws,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]);
+            }
+        };
+        frame(&mut ws,vec![]);
+        let out=frame(&mut ws,vec![]);
+        let new=locate(&out,"＋ 新建笔记");click(&mut ws,new);
+        let id=ws.db.active.expect("new note opened by click");
+        frame(&mut ws,vec![]);
+        frame(&mut ws,vec![egui::Event::Text("中文标题".into())]);
+        assert!(ws.db.notes[0].title.contains("中文标题"),"new note must focus its title: {:?}",ws.db.notes[0]);
+        let out=frame(&mut ws,vec![]);
+        let body=locate(&out,"在这里输入笔记…");
+        click(&mut ws,body);
+        frame(&mut ws,vec![egui::Event::Text("纯文本 **不渲染**".into())]);
+        assert_eq!(ws.db.notes[0].body,"纯文本 **不渲染**");
+        let out=frame(&mut ws,vec![]);
+        let all=locate(&out,"全部笔记");
+        let open=out.shapes.iter().filter_map(|s|find(&s.shape,"中文标题")).find(|p|p.y<90.).expect("horizontal open tab");
+        assert!(open.x>all.x && open.x<new.x,"tab must be between all-notes and new: {all:?} {open:?} {new:?}");
+        click(&mut ws,all);
+        assert!(ws.db.active.is_none());assert_eq!(NoteDb::load(&path).unwrap().notes[0].title,"中文标题");
+        assert_eq!(NoteDb::load(&path).unwrap().notes[0].body,"纯文本 **不渲染**");
+        let out=frame(&mut ws,vec![]);
+        // The title appears in both the open tab and the table row; select the row below the tab bar.
+        let row=out.shapes.iter().filter_map(|s|find(&s.shape,"中文标题")).find(|p|p.y>90.).expect("note table row");
+        click(&mut ws,row);assert_eq!(ws.db.active,Some(id));assert_eq!(ws.db.tabs,vec![id]);
+    }
+    #[test]
+    fn note_pages_render_at_window_minimum_and_regular_size() {
+        let dir=tempfile::tempdir().unwrap();let mut ws=NoteWorkspace::load(dir.path().join("notes.json"));
+        ws.new_note();let id=ws.db.active.unwrap();ws.db.notes[0].title="会议记录".into();ws.db.notes[0].body="纯文本 # * **".into();ws.edit_changed(id,Instant::now());ws.flush();
+        ws.new_note();ws.navigate(Some(id));
+        let ctx=Context::default();super::super::configure(&ctx);
+        for size in [Vec2::new(995.,650.),Vec2::new(1360.,860.)] {
+            let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()},|ctx|ws.show(ctx));
+            assert!(!out.shapes.is_empty());assert!(!ctx.tessellate(out.shapes,out.pixels_per_point).is_empty());
+        }
+        ws.navigate(None);
+        let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(1360.,860.))),..Default::default()},|ctx|ws.show(ctx));
+        assert!(!out.shapes.is_empty());
+    }
+}

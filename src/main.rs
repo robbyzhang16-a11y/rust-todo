@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod model;
 mod updater;
+mod notes;
+use notes::NoteWorkspace;
 use model::*;
 use chrono::{Local, DateTime, Datelike, NaiveDate, Months};
 use eframe::egui::{self, Align, Align2, Color32, ComboBox, Context, FontData, FontFamily, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit, Vec2};
@@ -61,7 +63,11 @@ impl Draft{
     if now>=p.at{AutoSaveAction::Save}else{AutoSaveAction::Wait(p.at-now)}
  }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Module { Todo, Note }
+const NAV_WIDTH:f32=132.;
 struct TodoApp {
+ module:Module, notes:NoteWorkspace,
  db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:StatusFilter, priority_filter:Option<Priority>, sort:Sort, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool, updates:updater::UpdateUi
 }
 impl TodoApp {
@@ -69,11 +75,38 @@ impl TodoApp {
     let font_ok=configure(&cc.egui_ctx);
     let mut updates=updater::UpdateUi::default();updates.init(&cc.egui_ctx);
     let path=data_path();let (db,message,load_failed)=match Database::load(&path){Ok(db)=>(db,"本地存储 · 已就绪".into(),false),Err(e)=>(Database::default(),e,true)};
-    Self{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok,updates}
+    let notes=NoteWorkspace::load(path.with_file_name("notes.json"));
+    Self{module:Module::Todo,notes,db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok,updates}
  }
  fn error(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=true}
  fn okay(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=false}
  fn can_switch(&mut self)->bool{self.save_draft()}
+ fn switch_module(&mut self,module:Module){
+    if module==self.module||self.confirm_delete{return;}
+    let saved=match self.module{Module::Todo=>self.save_draft(),Module::Note=>self.notes.can_leave()};
+    if saved{self.module=module;}
+ }
+ fn navigation(&mut self,ctx:&Context){
+    let mut selected=None;
+    egui::SidePanel::left("module-nav").exact_width(NAV_WIDTH).resizable(false).show_separator_line(true)
+      .frame(Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(10,16))).show(ctx,|ui|{
+        for (module,name) in [(Module::Todo,"Todo"),(Module::Note,"Note")]{
+          let active=self.module==module;
+          let (r,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),38.),Sense::click());
+          let p=ui.painter();if active||response.hovered(){p.rect_filled(r,5.,if active{Color32::from_rgb(229,239,249)}else{HOVER});}
+          let fg=if active{BLUE}else{MUTED};let c=r.left_center()+Vec2::new(17.,0.);
+          let stroke=Stroke::new(1.3_f32,fg);
+          p.rect_stroke(Rect::from_center_size(c,Vec2::new(15.,16.)),2.,stroke,egui::StrokeKind::Inside);
+          match module{
+             Module::Todo=>{p.line_segment([c+Vec2::new(-4.,0.),c+Vec2::new(-1.,3.)],stroke);p.line_segment([c+Vec2::new(-1.,3.),c+Vec2::new(4.,-3.)],stroke);},
+             Module::Note=>{for y in [-4.,0.,4.]{p.line_segment([c+Vec2::new(-4.,y),c+Vec2::new(4.,y)],stroke);}},
+          }
+          p.text(r.left_center()+Vec2::new(35.,0.),Align2::LEFT_CENTER,name,if active{heading(14.)}else{FontId::proportional(14.)},if active{BLUE}else{TEXT});
+          if response.clicked(){selected=Some(module);}
+        }
+      });
+    if let Some(module)=selected{self.switch_module(module);}
+ }
  fn open(&mut self, id:u64){if self.draft.as_ref().is_some_and(|d|d.task.id==id){return}if self.can_switch(){self.draft=self.db.tasks.iter().find(|t|t.id==id).cloned().map(Draft::new);self.preview=false;self.confirm_delete=false}}
  fn new_task(&mut self){if !self.load_failed&&self.can_switch(){let t=Task::blank(); self.draft=Some(Draft::new(t));self.preview=false;self.confirm_delete=false}}
  fn commit(&mut self,db:Database)->bool{
@@ -120,7 +153,7 @@ impl TodoApp {
  fn detail(&mut self,ctx:&Context)->Option<Rect>{
     if self.draft.is_none(){return None}
     let mut close=false;let mut retry=false;let mut discard=false;let mut delete=false;
-    let (initial,min_width,max_width)=detail_widths(ctx.screen_rect().width());
+    let (initial,min_width,max_width)=detail_widths(ctx.available_rect().width());
     let panel=egui::SidePanel::right("details").default_width(initial)
         .min_width(min_width).max_width(max_width).resizable(true).show_separator_line(true)
         .frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(20,14))).show(ctx,|ui|{
@@ -448,15 +481,20 @@ impl eframe::App for TodoApp{
  fn update(&mut self,ctx:&Context,_:&mut eframe::Frame){
    ctx.request_repaint_after(std::time::Duration::from_secs(30));
    let now=Local::now();
-   if ctx.input(|i|i.key_pressed(egui::Key::N)&&i.modifiers.ctrl){self.new_task()}
-   if ctx.input(|i|i.key_pressed(egui::Key::S)&&i.modifiers.ctrl){self.save_draft();}
-   let _=self.detail(ctx);self.main_panel(ctx,now);
+   if ctx.input(|i|i.key_pressed(egui::Key::N)&&i.modifiers.ctrl){match self.module{Module::Todo=>self.new_task(),Module::Note=>self.notes.new_note()}}
+   if ctx.input(|i|i.key_pressed(egui::Key::S)&&i.modifiers.ctrl){match self.module{Module::Todo=>{self.save_draft();},Module::Note=>{self.notes.flush();}}}
+   self.navigation(ctx);
+   match self.module {
+      Module::Todo=>{let _=self.detail(ctx);self.main_panel(ctx,now);},
+      Module::Note=>self.notes.show(ctx),
+   }
    self.auto_save_at(ctx,Instant::now());
-   if ctx.input(|i|i.viewport().close_requested())&&!self.can_switch(){
+   self.notes.auto_save(ctx,Instant::now());
+   if ctx.input(|i|i.viewport().close_requested())&&!(self.can_switch()&&self.notes.flush()){
       ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
    }
    // An update must not close over an invalid draft, active editor, quick-add text, or deletion dialog.
-   let can_restart=!self.draft.as_ref().is_some_and(Draft::dirty)&&self.quick_add.trim().is_empty()&&!self.confirm_delete&&!ctx.wants_keyboard_input();
+   let can_restart=!self.draft.as_ref().is_some_and(Draft::dirty)&&self.quick_add.trim().is_empty()&&!self.confirm_delete&&self.notes.can_restart()&&!ctx.wants_keyboard_input();
    self.updates.poll(ctx,can_restart);
 
    if self.confirm_delete {egui::Window::new("确认删除").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.label("确定删除此任务？此操作不能撤销。");ui.horizontal(|ui|{if ui.button("取消").clicked(){self.confirm_delete=false}if ui.button(RichText::new("删除").color(RED)).clicked(){self.delete()}});});}
@@ -477,7 +515,7 @@ fn main()->eframe::Result<()>{
     Ok(lock)=>lock,Err(error)=>{show_startup_error(&error);return Ok(())}
  };
  let icon=eframe::icon_data::from_png_bytes(include_bytes!("../assets/todo.png")).expect("embedded Todo icon");
- let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1360.,860.]).with_min_inner_size([995.,650.]).with_icon(icon),..Default::default()};
+ let opts=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1360.,860.]).with_min_inner_size([1127.,650.]).with_icon(icon),..Default::default()};
  eframe::run_native("Rust Todo",opts,Box::new(|cc|Ok(Box::new(TodoApp::new(cc)))))
 }
 
@@ -493,7 +531,7 @@ mod visual_tests {
  fn split_defaults_to_sixty_forty_and_drag_changes_width(){
    let ctx=Context::default();configure(&ctx);
    let mut db=Database::default();let mut task=Task::blank();task.title="拖拽测试".into();let _=db.upsert(task).unwrap();
-   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    let size=Vec2::new(1440.,900.);
    let mut frame=|events:Vec<egui::Event>|{
        let mut rect=None;
@@ -534,12 +572,12 @@ mod visual_tests {
    let mut db=Database::default();
    for status in Status::ALL { let mut t=Task::blank();t.title=format!("{}任务示例",status.label());t.assignee="张三".into();t.description="**描述**".into();t.status=status;db.upsert(t).unwrap(); }
    let draft=Some(Draft::new(db.tasks[2].clone()));
-   let mut app=TodoApp{db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
-   for (size,dpi) in [(Vec2::new(995.,650.),1.0),(Vec2::new(1360.,860.),1.25),(Vec2::new(1360.,800.),1.5),(Vec2::new(1360.,860.),2.0)] {
+   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   for (size,dpi) in [(Vec2::new(1127.,650.),1.0),(Vec2::new(1360.,860.),1.25),(Vec2::new(1360.,800.),1.5),(Vec2::new(1360.,860.),2.0)] {
      let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
      raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpi);
      raw.system_theme=Some(egui::Theme::Dark);
-     let output=ctx.run(raw,|ctx|{assert!(!ctx.style().visuals.dark_mode);assert_eq!(ctx.style().visuals.widgets.inactive.bg_stroke.color,LINE);let _=app.detail(ctx);app.main_panel(ctx,Local::now());});
+     let output=ctx.run(raw,|ctx|{assert!(!ctx.style().visuals.dark_mode);assert_eq!(ctx.style().visuals.widgets.inactive.bg_stroke.color,LINE);app.navigation(ctx);let _=app.detail(ctx);app.main_panel(ctx,Local::now());});
      assert!(!output.shapes.is_empty());
      fn visible_text(shape:&egui::Shape,clip:Rect,needle:&str)->bool{
        match shape{
@@ -584,7 +622,7 @@ mod screenshot_test {
        ("提交代码审查",Status::Done,Priority::Medium,Some("2026-12-23")),
        ("确认版本发布",Status::Done,Priority::Low,Some("2026-12-22")),
    ] {let mut t=Task::blank();t.title=title.into();t.assignee=if priority==Priority::High{"张三"}else{"李四"}.into();t.status=status;t.priority=priority;t.due=due.map(str::to_owned);t.description="## 开发事项\n- [x] 定义消息读取接口\n- [ ] 完善认证及异常处理\n- [ ] 编写接口测试\n\n交付前验证接口和手机通知。".into();db.upsert(t).unwrap();}
-   let mut app=TodoApp{draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    app.draft.as_mut().unwrap().task.description.clear();
    app.draft.as_mut().unwrap().original.description.clear();
    let size=Vec2::new(1360.,860.);let mut updates=vec![];let mut final_meshes=vec![];
@@ -593,7 +631,7 @@ mod screenshot_test {
      raw.system_theme=Some(egui::Theme::Dark);
      raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
      let output=ctx.run(raw,|ctx|{
-        let _=app.detail(ctx);app.main_panel(ctx,Local::now());
+        app.navigation(ctx);let _=app.detail(ctx);app.main_panel(ctx,Local::now());
      });
      for (n,(id,delta)) in output.textures_delta.set.into_iter().enumerate(){
        let size=delta.image.size();let pixels:Vec<u8>=match delta.image {
@@ -676,7 +714,7 @@ mod autosave_tests {
  use super::*;
 
  fn app(path:PathBuf,db:Database)->TodoApp{
-   TodoApp{db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()}
+   TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()}
  }
  #[test]
  fn debounce_creates_task_and_saves_all_fields_without_button(){
