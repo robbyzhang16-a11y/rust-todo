@@ -2,7 +2,7 @@ use super::{action_button, heading, quiet_button, BLUE, BG, HOVER, LINE, MUTED, 
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Align, Align2, Color32, Context, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit, Vec2};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::{self, Write}, path::{Path, PathBuf}, time::Instant};
+use std::{collections::{HashSet,BTreeMap}, fs, io::{self, Write}, path::{Path, PathBuf}, time::Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Note {
@@ -23,9 +23,11 @@ struct NoteDb {
     tabs: Vec<u64>,
     #[serde(default)]
     active: Option<u64>,
+    #[serde(default)]
+    daily_sequences: BTreeMap<String,u64>,
 }
 impl Default for NoteDb {
-    fn default() -> Self { Self { schema_version: 1, next_id: 1, notes: vec![], tabs: vec![], active: None } }
+    fn default() -> Self { Self { schema_version: 1, next_id: 1, notes: vec![], tabs: vec![], active: None, daily_sequences: BTreeMap::new() } }
 }
 impl NoteDb {
     fn load(path: &Path) -> Result<Self, String> {
@@ -43,6 +45,25 @@ impl NoteDb {
         db.tabs.retain(|id| ids.contains(id) && seen.insert(*id));
         if db.active.is_some_and(|id| !db.tabs.contains(&id)) { db.active = None; }
         Ok(db)
+    }
+    fn next_name(&mut self, date: &str) -> Result<String,String> {
+        let counter=self.daily_sequences.entry(date.to_owned()).or_insert(0);
+        let prefix=format!("{date}-");
+        // Account for old files and manually chosen names, but never reuse an
+        // allocated suffix after its note is renamed or deleted.
+        for note in &self.notes {
+            if let Some(n)=note.title.strip_prefix(&prefix).and_then(|s|s.parse::<u64>().ok()) {*counter=(*counter).max(n);}
+        }
+        *counter=counter.checked_add(1).ok_or("当天笔记编号已达上限")?;
+        Ok(format!("{date}-{counter}"))
+    }
+    fn add(&mut self,date:&str,title:Option<String>,body:String)->Result<u64,String>{
+        let id=self.next_id;let next_id=id.checked_add(1).ok_or("笔记 ID 已达上限")?;
+        let generated=self.next_name(date)?;
+        let title=title.filter(|t|!t.trim().is_empty()).unwrap_or(generated);
+        self.next_id=next_id;
+        self.notes.push(Note{id,title,body,updated_at:Utc::now()});
+        self.tabs.push(id);self.active=Some(id);Ok(id)
     }
     fn save(&self, path: &Path) -> Result<(), String> {
         let parent = path.parent().ok_or("无效的笔记目录")?;
@@ -64,19 +85,21 @@ pub struct NoteWorkspace {
     error: Option<String>,
     load_failed: bool,
     confirm_delete: Option<u64>,
-    focus_title: bool,
+    focus_body: bool,
+    rename_tab: Option<u64>,
+    rename_focus: bool,
     scroll_active: bool,
 }
 impl NoteWorkspace {
     pub fn load(path: PathBuf) -> Self {
         match NoteDb::load(&path) {
-            Ok(db) => Self { db, path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_title: false, scroll_active: true },
-            Err(e) => Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: Some(e), load_failed: true, confirm_delete: None, focus_title: false, scroll_active: false },
+            Ok(db) => Self { db, path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: true },
+            Err(e) => Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: Some(e), load_failed: true, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: false },
         }
     }
     #[cfg(test)]
     pub fn empty(path: PathBuf) -> Self {
-        Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_title: false, scroll_active: false }
+        Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: false }
     }
     fn mark_dirty(&mut self, now: Instant) {
         self.dirty = true;
@@ -110,19 +133,16 @@ impl NoteWorkspace {
             self.scroll_active = true;
         }
         self.db.active = id;
-        self.focus_title = false;
+        self.focus_body = false;self.rename_tab=None;
         self.mark_dirty(Instant::now());
         self.flush();
     }
     pub fn new_note(&mut self) {
         if self.load_failed || self.confirm_delete.is_some() || !self.flush() { return; }
-        let id = self.db.next_id;
-        let Some(next_id) = id.checked_add(1) else { self.error = Some("笔记 ID 已达上限".into()); return; };
-        self.db.next_id = next_id;
-        self.db.notes.push(Note { id, title: String::new(), body: String::new(), updated_at: Utc::now() });
-        self.db.tabs.push(id);
-        self.db.active = Some(id);
-        self.focus_title = true;
+        let date=Local::now().format("%Y%m%d").to_string();
+        if let Err(e)=self.db.add(&date,None,String::new()){self.error=Some(e);return;}
+        self.focus_body = true;
+        self.rename_tab=None;
         self.scroll_active = true;
         self.mark_dirty(Instant::now());
         self.flush();
@@ -138,7 +158,7 @@ impl NoteWorkspace {
         if self.confirm_delete.is_some() || !self.flush() { return; }
         if !self.db.tabs.contains(&id) { return; }
         Self::remove_tab(&mut self.db, id);
-        self.focus_title = false;
+        self.focus_body = false;self.rename_tab=None;
         self.scroll_active = true;
         self.mark_dirty(Instant::now());
         self.flush();
@@ -160,10 +180,37 @@ impl NoteWorkspace {
         }
     }
 
+    pub fn agent_list(&mut self,query:&str)->Result<serde_json::Value,String>{
+        if self.load_failed || !self.flush(){return Err("笔记尚未成功保存或不能读取".into());}
+        let q=query.to_lowercase();let mut notes:Vec<_>=self.db.notes.iter().filter(|n|q.is_empty()||n.name().to_lowercase().contains(&q)||n.body.to_lowercase().contains(&q)).collect();
+        notes.sort_by_key(|n|std::cmp::Reverse(n.updated_at));
+        let total=notes.len();let items:Vec<_>=notes.into_iter().take(100).map(|n|serde_json::json!({"id":n.id,"title":n.name(),"summary":n.body.chars().take(120).collect::<String>(),"updated_at":n.updated_at})).collect();
+        Ok(serde_json::json!({"total":total,"notes":items}))
+    }
+    pub fn agent_read(&mut self,id:u64)->Result<serde_json::Value,String>{
+        if self.load_failed || !self.flush(){return Err("笔记尚未成功保存或不能读取".into());}
+        let n=self.db.notes.iter().find(|n|n.id==id).ok_or("找不到笔记")?;
+        Ok(serde_json::json!({"id":n.id,"title":n.name(),"body":n.body.chars().take(30000).collect::<String>(),"truncated":n.body.chars().nth(30000).is_some()}))
+    }
+    pub fn agent_write(&mut self,id:Option<u64>,title:Option<String>,body:Option<String>)->Result<serde_json::Value,String>{
+        if self.load_failed || !self.can_leave(){return Err("请先完成正在编辑或删除的笔记".into());}
+        if title.as_ref().is_some_and(|s|s.chars().count()>200||s.contains(['\u{0}','\n','\r'])) || body.as_ref().is_some_and(|s|s.len()>1024*1024){return Err("笔记标题或内容超出限制".into());}
+        let mut next=self.db.clone();
+        let id=if let Some(id)=id{
+            let n=next.notes.iter_mut().find(|n|n.id==id).ok_or("找不到笔记")?;
+            if let Some(t)=title{n.title=t;}if let Some(b)=body{n.body=b;}n.updated_at=Utc::now();id
+        }else{next.add(&Local::now().format("%Y%m%d").to_string(),title,body.unwrap_or_default())?};
+        next.save(&self.path)?;
+        self.db=next;self.error=None;self.scroll_active=true;
+        let n=self.db.notes.iter().find(|n|n.id==id).unwrap();
+        Ok(serde_json::json!({"id":id,"title":n.name(),"saved":true}))
+    }
+
     pub fn show(&mut self, ctx: &Context) {
         let mut select = None::<Option<u64>>;
         let mut close = None;
         let mut create = false;
+        let mut rename = None;let mut rename_changed=None;let mut rename_done=false;
         egui::TopBottomPanel::top("note-tabs")
             .frame(Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(12,8)))
             .show(ctx, |ui| {
@@ -176,13 +223,28 @@ impl NoteWorkspace {
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.;
                                 for id in self.db.tabs.iter().copied() {
-                                    if let Some(n) = self.db.notes.iter().find(|n| n.id == id) {
+                                    if let Some(n) = self.db.notes.iter_mut().find(|n| n.id == id) {
                                         let active = self.db.active == Some(id);
                                         ui.push_id(id, |ui| {
-                                            let (response, x) = tab(ui, n.name(), active, 168., true);
-                                            if response.clicked() { select = Some(Some(id)); }
-                                            if x.is_some_and(|r| r.clicked()) { close = Some(id); }
-                                            if active && self.scroll_active { response.scroll_to_me(Some(Align::Center)); }
+                                            if self.rename_tab==Some(id) {
+                                                let response=ui.add_sized([168.,32.],TextEdit::singleline(&mut n.title).id_salt(("rename",id)).hint_text("笔记名称"));
+                                                if self.rename_focus{
+                                                   response.request_focus();self.rename_focus=false;
+                                                   if let Some(mut state)=TextEdit::load_state(ui.ctx(),response.id){
+                                                       state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0),egui::text::CCursor::new(n.title.chars().count()))));
+                                                       state.store(ui.ctx(),response.id);
+                                                   }
+                                                }
+                                                if response.changed(){rename_changed=Some(id);}
+                                                if response.lost_focus() || ui.input(|i|i.key_pressed(egui::Key::Enter)){rename_done=true;}
+                                            }else{
+                                                let (response, x) = tab(ui, n.name(), active, 168., true);
+                                                if response.double_clicked(){rename=Some(id);}
+                                                else if response.clicked() { select = Some(Some(id)); }
+                                                response.context_menu(|ui|{if ui.button("重命名").clicked(){rename=Some(id);ui.close_menu();}});
+                                                if x.is_some_and(|r| r.clicked()) { close = Some(id); }
+                                                if active && self.scroll_active { response.scroll_to_me(Some(Align::Center)); }
+                                            }
                                         });
                                     }
                                 }
@@ -192,6 +254,9 @@ impl NoteWorkspace {
                 });
             });
         self.scroll_active = false;
+        if let Some(id)=rename_changed{self.edit_changed(id,Instant::now());}
+        if rename_done{self.rename_tab=None;self.flush();}
+        if let Some(id)=rename{self.navigate(Some(id));if self.db.active==Some(id){self.rename_tab=Some(id);self.rename_focus=true;ctx.request_repaint();}}
         if create { self.new_note(); }
         else if let Some(id) = close { self.close_tab(id); }
         else if let Some(id) = select { self.navigate(id); }
@@ -286,9 +351,7 @@ impl NoteWorkspace {
             ui.allocate_ui_with_layout(Vec2::new(width,height),Layout::top_down(Align::Min),|ui| {
                 ui.set_width(width);
                 ui.add_space(4.);
-                let title = ui.add(TextEdit::singleline(&mut n.title).id_salt(("note-title",id)).desired_width(width).font(heading(26.)).frame(false).margin(egui::Margin::ZERO).hint_text("未命名笔记"));
-                if self.focus_title { title.request_focus(); self.focus_title = false; }
-                changed |= title.changed();
+                ui.label(RichText::new(n.name()).font(heading(26.)).color(TEXT));
                 ui.label(RichText::new(format!("最后编辑：{}",n.updated_at.with_timezone(&Local).format("%Y-%m-%d %H:%M"))).size(12.).color(MUTED));
                 ui.add_space(9.);
                 ui.separator();
@@ -297,6 +360,7 @@ impl NoteWorkspace {
                 egui::ScrollArea::vertical().id_salt(("note-body-scroll",id)).auto_shrink([false,false]).max_height(height).show(ui,|ui|{
                     ui.set_min_height(height);
                     let body = ui.add(TextEdit::multiline(&mut n.body).id_salt(("note-body",id)).font(FontId::proportional(15.)).desired_width(ui.available_width()).desired_rows((height/20.).max(4.) as usize).frame(false).margin(egui::Margin::symmetric(3,5)).hint_text("在这里输入笔记…"));
+                    if self.focus_body {body.request_focus();self.focus_body=false;}
                     changed |= body.changed();
                 });
             });
@@ -331,6 +395,15 @@ fn tab(ui: &mut egui::Ui, title: &str, active: bool, width: f32, closable: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_names_persist_per_day_after_rename_and_delete(){
+        let dir=tempfile::tempdir().unwrap();let p=dir.path().join("notes.json");
+        let mut db=NoteDb::default();let id=db.add("20261225",None,String::new()).unwrap();
+        assert_eq!(db.notes[0].title,"20261225-1");db.notes[0].title="改名".into();db.add("20261225",None,String::new()).unwrap();
+        db.notes.retain(|n|n.id!=id);db.notes.clear();db.save(&p).unwrap();
+        let mut db=NoteDb::load(&p).unwrap();db.add("20261225",None,String::new()).unwrap();db.add("20261226",None,String::new()).unwrap();
+        assert_eq!(db.notes[0].title,"20261225-3");assert_eq!(db.notes[1].title,"20261226-1");
+    }
     #[test]
     fn autosave_plain_text_and_tab_lifecycle() {
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("notes.json");
@@ -394,9 +467,15 @@ mod tests {
         let out=frame(&mut ws,vec![]);
         let new=locate(&out,"＋ 新建笔记");click(&mut ws,new);
         let id=ws.db.active.expect("new note opened by click");
+        let out=frame(&mut ws,vec![]);
+        let automatic=ws.db.notes[0].title.clone();
+        assert!(automatic.ends_with("-1"));assert_eq!(automatic.len(),10);
+        let tab_pos=out.shapes.iter().filter_map(|s|find(&s.shape,&automatic)).find(|p|p.y<90.).unwrap();
+        click(&mut ws,tab_pos);click(&mut ws,tab_pos);
         frame(&mut ws,vec![]);
+        assert_eq!(ws.rename_tab,Some(id),"double click starts inline rename");
         frame(&mut ws,vec![egui::Event::Text("中文标题".into())]);
-        assert!(ws.db.notes[0].title.contains("中文标题"),"new note must focus its title: {:?}",ws.db.notes[0]);
+        assert_eq!(ws.db.notes[0].title,"中文标题","inline rename selects the prior title");
         let out=frame(&mut ws,vec![]);
         let body=locate(&out,"在这里输入笔记…");
         click(&mut ws,body);

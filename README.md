@@ -95,3 +95,11 @@ GitHub Actions 在 Windows runner 上运行 Rust 测试、构建 x64 程序、�
 - 顶部固定全部笔记标签，打开或新建时增加横向标签页；关闭标签页不删除内容，重启后恢复打开的标签页。
 - 修改后自动保存，切换模块、标签页或退出前立即写入；写入失败保留未保存内容，显示错误及重试按钮。
 - 笔记单独原子存储于同目录 notes.json，保留原 tasks.json 格式。Ctrl+N 在当前模块新建，Ctrl+S 可立即写入。
+
+## v1.2.0
+
+- 新笔记自动命名为本地日期 YYYYMMDD-1、YYYYMMDD-2……；计数按天持久化，删除或改名后不会重新使用已分配编号。双击笔记标签或右键重命名，自动保存。
+- 全局右侧 AI Chat，可拖动宽度或隐藏，使用左下角 AI Chat 按钮重新打开；支持纯文本提问、流式输出、停止及新对话。
+- 使用 AgentAI 0.7.7。设置支持 OpenAI Chat Completions 兼容 Base URL（如 https://api.openai.com/v1）、API Key 和 Model；需自行提供可用 API，模型服务的计费独立。不要在地址中填写密钥。
+- AgentAI 注册 Todo/Note 业务工具，可查询、读取、创建和修改数据；写入时展示具体修改并由用户确认。不存在任意文件或命令执行工具。
+- 配置与对话保存在同一 RustTodo 本地数据目录的 ai-settings.json 和 ai-chat.json；Windows DPAPI 保护 API Key。对话和工具结果留存于本地，但使用 Agent 时相关内容会发送给配置的模型服务。切换端点或模型后须新建会话以避免跨服务发送历史。
