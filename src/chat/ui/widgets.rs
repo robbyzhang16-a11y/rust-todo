@@ -49,15 +49,14 @@ pub(super) fn chat_icon(
         Color32::from_rgb(181, 179, 174)
     };
     if primary {
-        p.circle_filled(
-            c,
-            14.,
-            if enabled {
-                BLUE
-            } else {
-                Color32::from_rgb(220, 222, 223)
-            },
-        );
+        let bg = if !enabled {
+            Color32::from_rgb(224, 226, 228)
+        } else if matches!(icon, Icon::Stop) {
+            Color32::from_rgb(238, 239, 241)
+        } else {
+            BLUE
+        };
+        p.circle_filled(c, 13., bg);
     } else if enabled && response.hovered() {
         p.rect_filled(r, 5., BG);
     }
@@ -79,11 +78,7 @@ pub(super) fn chat_icon(
             p.line_segment([c + Vec2::new(0., -5.), c + Vec2::new(4., -1.)], st);
         }
         Icon::Stop => {
-            p.rect_filled(
-                Rect::from_center_size(c, Vec2::splat(9.)),
-                1.,
-                Color32::WHITE,
-            );
+            p.rect_filled(Rect::from_center_size(c, Vec2::splat(9.)), 1., TEXT);
         }
     }
     response.on_hover_text(hint)
@@ -103,14 +98,30 @@ pub(super) fn paint_note_icon(ui: &mut egui::Ui, color: Color32) {
         p.line_segment([c + Vec2::new(-3., y), c + Vec2::new(3., y)], st);
     }
 }
+#[cfg(test)]
 pub(in crate::chat) fn user_bubble(ui: &mut egui::Ui, line: &ChatLine) -> egui::Response {
-    let m = (ui.available_width() * 0.84 - 18.).max(68.);
-    let font = FontId::proportional(14.);
-    let text_width = ui
-        .painter()
-        .layout(line.text.clone(), font, TEXT, m)
-        .size()
-        .x;
+    render_user_message(ui, line, false).0
+}
+
+pub(super) fn user_message(ui: &mut egui::Ui, line: &ChatLine, editable: bool) -> bool {
+    render_user_message(ui, line, editable).1
+}
+
+fn render_user_message(
+    ui: &mut egui::Ui,
+    line: &ChatLine,
+    editable: bool,
+) -> (egui::Response, bool) {
+    // Reserve a small unobtrusive edit affordance beside the right-aligned bubble.
+    let available = ui.available_width().max(32.);
+    let m = (available * 0.84 - 18.)
+        .min(available - if editable { 48. } else { 22. })
+        .max(12.);
+    let font = FontId::proportional(13.5);
+    // Very large user messages still retain their original history text. Keep
+    // preview layout bounded and expose exact content through clipboard.
+    let display = abbrev(&line.text, 12_000);
+    let text_width = ui.painter().layout(display.clone(), font, TEXT, m).size().x;
     let ref_width = line
         .references
         .iter()
@@ -121,12 +132,13 @@ pub(in crate::chat) fn user_bubble(ui: &mut egui::Ui, line: &ChatLine) -> egui::
                 .x
         })
         .fold(0_f32, f32::max);
-    let width = text_width.max(ref_width).max(65.).min(m);
+    let width = text_width.max(ref_width).max(64.).min(m);
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-        Frame::new()
-            .fill(Color32::from_rgb(232, 240, 251))
-            .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(12, 9))
+        ui.spacing_mut().item_spacing.x = 4.;
+        let bubble = Frame::new()
+            .fill(Color32::from_rgb(241, 243, 245))
+            .corner_radius(9)
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_min_width(width);
                 ui.set_max_width(width);
@@ -141,16 +153,126 @@ pub(in crate::chat) fn user_bubble(ui: &mut egui::Ui, line: &ChatLine) -> egui::
                     }
                     if !line.text.is_empty() {
                         ui.add(
-                            egui::Label::new(RichText::new(&line.text).size(14.).color(TEXT))
-                                .wrap(),
+                            egui::Label::new(RichText::new(display).size(13.5).color(TEXT))
+                                .wrap()
+                                .selectable(true),
                         );
+                    }
+                    if line.text.chars().count() > 12_000 {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("复制全文").size(11.).color(MUTED))
+                                    .frame(false),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(line.text.clone());
+                        }
                     }
                 });
             })
-            .response
+            .response;
+        let mut clicked = false;
+        if editable {
+            let (r, edit) = ui.allocate_exact_size(Vec2::splat(21.), Sense::click());
+            if ui.rect_contains_pointer(bubble.rect) || edit.hovered() || edit.has_focus() {
+                let p = ui.painter();
+                if edit.hovered() {
+                    p.rect_filled(r, 4., BG);
+                }
+                let c = r.center();
+                let st = Stroke::new(1.25_f32, MUTED);
+                // Small pencil glyph, no separate repetitive editing row.
+                p.line_segment([c + Vec2::new(-5., 5.), c + Vec2::new(3., -3.)], st);
+                p.line_segment([c + Vec2::new(-2., 6.), c + Vec2::new(6., -2.)], st);
+                p.line_segment([c + Vec2::new(3., -3.), c + Vec2::new(6., -2.)], st);
+                p.line_segment([c + Vec2::new(-5., 5.), c + Vec2::new(-2., 6.)], st);
+            }
+            clicked = edit.on_hover_text("编辑这条消息并重新生成").clicked();
+        }
+        (bubble, clicked)
     })
     .inner
 }
+
+pub(super) fn activity_group(
+    ui: &mut egui::Ui,
+    lines: &[ChatLine],
+    expanded: bool,
+) -> egui::Response {
+    let states = lines.iter().map(|l| {
+        l.trace
+            .as_ref()
+            .map(|t| t.state.clone())
+            .unwrap_or_else(|| legacy_tool_trace(&l.text).state)
+    });
+    let mut failed = 0usize;
+    let mut running = 0usize;
+    let mut interrupted = 0usize;
+    for state in states {
+        match state.as_str() {
+            "failed" => failed += 1,
+            "cancelled" => interrupted += 1,
+            "completed" => (),
+            _ => running += 1,
+        }
+    }
+    let (r, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.), 23.), Sense::click());
+    let p = ui.painter();
+    if response.hovered() {
+        p.rect_filled(r, 4., BG);
+    }
+    let status = if failed > 0 {
+        format!("{failed} 项失败")
+    } else if running > 0 {
+        format!("{running} 项执行中")
+    } else if interrupted > 0 {
+        format!("{interrupted} 项中断")
+    } else {
+        "已完成".into()
+    };
+    let status_color = if failed > 0 {
+        RED
+    } else if running > 0 {
+        BLUE
+    } else {
+        MUTED
+    };
+    let x = r.left_center() + Vec2::new(7., 0.);
+    p.circle_filled(x, 3., status_color);
+    let label = format!("执行了 {} 个工具", lines.len());
+    let title_rect = Rect::from_min_max(
+        r.min + Vec2::new(17., 0.),
+        egui::pos2((r.right() - 90.).max(r.left() + 17.), r.bottom()),
+    );
+    p.with_clip_rect(title_rect).text(
+        title_rect.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.),
+        MUTED,
+    );
+    p.text(
+        r.right_center() - Vec2::new(16., 0.),
+        Align2::RIGHT_CENTER,
+        &status,
+        FontId::proportional(11.),
+        status_color,
+    );
+    let c = r.right_center() - Vec2::new(6., 0.);
+    let dir = if expanded { -1. } else { 1. };
+    p.line_segment(
+        [c + Vec2::new(-3., -2. * dir), c + Vec2::new(0., 2. * dir)],
+        Stroke::new(1_f32, MUTED),
+    );
+    p.line_segment(
+        [c + Vec2::new(0., 2. * dir), c + Vec2::new(3., -2. * dir)],
+        Stroke::new(1_f32, MUTED),
+    );
+    response.on_hover_text("点击展开工具执行记录、参数与结果")
+}
+
 pub(super) fn tool_row(
     ui: &mut egui::Ui,
     t: &ToolTrace,
@@ -158,7 +280,7 @@ pub(super) fn tool_row(
     has_details: bool,
 ) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 25.),
+        Vec2::new(ui.available_width().max(1.), 22.),
         if has_details {
             Sense::click()
         } else {
@@ -198,7 +320,7 @@ pub(super) fn tool_row(
     };
     let text_rect = Rect::from_min_max(
         r.min + Vec2::new(22., 0.),
-        egui::pos2(r.right() - 78., r.bottom()),
+        egui::pos2((r.right() - 78.).max(r.left() + 22.), r.bottom()),
     );
     p.with_clip_rect(text_rect).text(
         text_rect.left_center(),
@@ -212,7 +334,7 @@ pub(super) fn tool_row(
         Align2::RIGHT_CENTER,
         status,
         FontId::proportional(11.),
-        MUTED,
+        icon_color,
     );
     if has_details {
         let c = r.right_center() - Vec2::new(6., 0.);
@@ -283,18 +405,28 @@ pub(super) fn tool_details(ui: &mut egui::Ui, index: usize, t: &ToolTrace) {
                 .show(ui, |ui| {
                     ui.label(RichText::new("参数").font(heading(11.)).color(MUTED));
                     ui.add(
-                        egui::Label::new(RichText::new(readable_json(&t.args)).size(12.))
-                            .wrap()
-                            .selectable(true),
+                        egui::Label::new(
+                            RichText::new(abbrev(&readable_json(&t.args), 6000)).size(12.),
+                        )
+                        .wrap()
+                        .selectable(true),
                     );
+                    if t.args.chars().count() > 6000 && ui.button("复制参数").clicked() {
+                        ui.ctx().copy_text(t.args.clone());
+                    }
                     if !t.result.is_empty() {
                         ui.separator();
                         ui.label(RichText::new("结果").font(heading(11.)).color(MUTED));
                         ui.add(
-                            egui::Label::new(RichText::new(readable_json(&t.result)).size(12.))
-                                .wrap()
-                                .selectable(true),
+                            egui::Label::new(
+                                RichText::new(abbrev(&readable_json(&t.result), 6000)).size(12.),
+                            )
+                            .wrap()
+                            .selectable(true),
                         );
+                        if t.result.chars().count() > 6000 && ui.button("复制结果").clicked() {
+                            ui.ctx().copy_text(t.result.clone());
+                        }
                     }
                 });
         });

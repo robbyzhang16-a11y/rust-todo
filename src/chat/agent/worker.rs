@@ -40,27 +40,40 @@ pub(in crate::chat) fn build_user_prompt(message: &str, references: &[ChatRefere
     prompt
 }
 pub(in crate::chat) fn safe_error(e: impl ToString, key: &str) -> String {
-    let s = e.to_string();
-    let s = if key.is_empty() {
-        s
-    } else {
-        s.replace(key, "[已隐藏]")
-    };
-    s.chars().take(800).collect()
+    crate::diagnostics::redact(&e.to_string(), &[key])
+        .chars()
+        .take(800)
+        .collect()
 }
+fn diagnostic_error(e: impl ToString, key: &str) -> String {
+    // Preserve detail for the bounded local diagnostic log. UI truncates separately.
+    crate::diagnostics::redact(&e.to_string(), &[key])
+}
+#[cfg(test)]
 pub(in crate::chat) async fn run_agent(
+    settings: Settings,
+    history: Conversation,
+    prompt: String,
+    bridge: Bridge,
+    stop: oneshot::Receiver<()>,
+) {
+    let outcome = run_agent_outcome(settings, history, prompt, bridge.clone(), stop).await;
+    bridge.emit(outcome);
+}
+// Return completion rather than emitting early so callers can close the
+// current extension runtime before starting another steered turn.
+pub(super) async fn run_agent_outcome(
     settings: Settings,
     mut history: Conversation,
     prompt: String,
     bridge: Bridge,
     mut stop: oneshot::Receiver<()>,
-) {
+) -> WorkerEvent {
     let key = settings.api_key.clone();
     let endpoint = match settings.endpoint() {
         Ok(v) => v,
         Err(e) => {
-            bridge.emit(WorkerEvent::Done(history, None, Some(e)));
-            return;
+            return WorkerEvent::Done(history, None, Some(e));
         }
     };
     agentai::tls::install_crypto_provider();
@@ -77,8 +90,7 @@ pub(in crate::chat) async fn run_agent(
     {
         Ok(c) => c,
         Err(e) => {
-            bridge.emit(WorkerEvent::Done(history, None, Some(safe_error(e, &key))));
-            return;
+            return WorkerEvent::Done(history, None, Some(diagnostic_error(e, &key)));
         }
     };
     let mode = if settings.full_access {
@@ -94,19 +106,18 @@ pub(in crate::chat) async fn run_agent(
     let start = agent
         .run_stream::<String>(prompt)
         .with_conversation(&history);
-    let result = tokio::select! {_= &mut stop=>{bridge.emit(WorkerEvent::Done(history,None,Some("已停止".into())));return}, r=start=>r};
+    let result = tokio::select! {biased; _= &mut stop=>{return WorkerEvent::Done(history,None,Some("已停止".into()))}, r=start=>r};
     let mut stream = match result {
         Ok(s) => s,
         Err(e) => {
-            bridge.emit(WorkerEvent::Done(history, None, Some(safe_error(e, &key))));
-            return;
+            return WorkerEvent::Done(history, None, Some(diagnostic_error(e, &key)));
         }
     };
     bridge.emit(WorkerEvent::Progress(stream.progress()));
     loop {
         let event = tokio::select! {
             biased;
-            _=&mut stop=>{history.append_interrupted(&stream.progress());bridge.emit(WorkerEvent::Done(history,None,Some("已停止".into())));return},
+            _=&mut stop=>{history.append_interrupted(&stream.progress());return WorkerEvent::Done(history,None,Some("已停止".into()))},
             event=stream.next()=>event
         };
         match event {
@@ -129,22 +140,15 @@ pub(in crate::chat) async fn run_agent(
             }),
             Some(Ok(AgentEvent::Finished(r))) => {
                 history.append(&r);
-                bridge.emit(WorkerEvent::Done(history, Some(r.answer), None));
-                return;
+                return WorkerEvent::Done(history, Some(r.answer), None);
             }
             Some(Err(e)) => {
                 history.append_interrupted(&stream.progress());
-                bridge.emit(WorkerEvent::Done(history, None, Some(safe_error(e, &key))));
-                return;
+                return WorkerEvent::Done(history, None, Some(diagnostic_error(e, &key)));
             }
             None => {
                 history.append_interrupted(&stream.progress());
-                bridge.emit(WorkerEvent::Done(
-                    history,
-                    None,
-                    Some("响应提前结束".into()),
-                ));
-                return;
+                return WorkerEvent::Done(history, None, Some("响应提前结束".into()));
             }
             _ => {}
         }

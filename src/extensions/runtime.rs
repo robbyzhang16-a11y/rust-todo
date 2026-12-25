@@ -92,7 +92,7 @@ impl ExtensionRuntime {
         tool: &str,
         args: Value,
     ) -> Result<String, String> {
-        if args.to_string().len() > 64 * 1024 {
+        if !super::args_within_limit(&args) {
             return Err("MCP 参数过大".into());
         }
         let args = match args {

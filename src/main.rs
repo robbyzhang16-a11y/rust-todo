@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
 mod chat;
+mod diagnostics;
 mod extensions;
 mod notes;
 mod project;
@@ -55,11 +56,20 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
-    eframe::run_native(
+    let data_dir = data_path()
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    diagnostics::install_panic_hook(data_dir.clone());
+    let result = eframe::run_native(
         "Rust Todo",
         window_options(),
         Box::new(|cc| Ok(Box::new(TodoApp::new(cc)))),
-    )
+    );
+    if let Err(error) = &result {
+        diagnostics::record_error(&data_dir, "程序运行", &error.to_string(), &[]);
+    }
+    result
 }
 
 #[cfg(test)]

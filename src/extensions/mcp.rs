@@ -1,6 +1,6 @@
 //! MCP transport, restricted child-process environment, discovery and tool calls.
 use super::config::{http_url, loopback, Server, Transport};
-use super::output::{bounded_json, clipped, redact, redact_json, OUTPUT_LIMIT};
+use super::output::{bounded_json, serialized_len_within, Redactor, CATALOG_LIMIT, OUTPUT_LIMIT};
 use rmcp::{
     model::{CallToolRequestParams, PaginatedRequestParams},
     service::RunningService,
@@ -19,6 +19,8 @@ use std::{
 use tokio::process::Command;
 
 const MAX_TOOLS: usize = 128;
+const MAX_RAW_OUTPUT: usize = 256 * 1024;
+const OMITTED_OUTPUT: &str = "[MCP 输出过长，已省略]";
 
 /// Standard process variables only. Extra names must be explicitly configured.
 /// Never hand a local server arbitrary environment variables by default.
@@ -53,7 +55,7 @@ fn env_value(name: &str) -> Result<String, String> {
 pub(super) struct Connection {
     service: RunningService<RoleClient, ()>,
     tools: BTreeMap<String, Value>,
-    secrets: Vec<String>,
+    redactor: Redactor,
 }
 impl Connection {
     pub(super) async fn open(server: &Server) -> Result<Self, String> {
@@ -207,7 +209,7 @@ impl Connection {
         let mut connection = Self {
             service,
             tools: BTreeMap::new(),
-            secrets,
+            redactor: Redactor::new(secrets)?,
         };
         if let Err(e) = connection.discover(server).await {
             let _ = connection
@@ -240,18 +242,31 @@ impl Connection {
                     || name.is_empty()
                     || name.len() > 128
                     || self.tools.len() >= MAX_TOOLS
-                    || redact(&name, &self.secrets) != name
+                    || self.redactor.contains(&name)
                 {
                     continue;
                 }
                 // Never use an untrusted advertised annotation as an authorization decision.
                 let description = tool.description.as_deref().unwrap_or_default();
                 let schema = Value::Object(tool.input_schema.as_ref().clone());
-                if schema.to_string().len() > 16 * 1024 {
+                if serialized_len_within(&schema, 16 * 1024).is_none() {
                     continue;
                 }
-                let entry = json!({"server":server,"tool":name,"description":clipped(description,1200),"inputSchema":schema});
-                self.tools.insert(name, redact_json(entry, &self.secrets));
+                // Match the whole description before clipping; never cut through a credential.
+                let Some(schema) = self.redactor.json(schema, CATALOG_LIMIT) else {
+                    continue;
+                };
+                // Public metadata keys remain stable so the model can actually
+                // discover the tool. Redact each untrusted value exactly once.
+                let entry = json!({
+                    "server":self.redactor.text(server, 128),
+                    "tool":name,
+                    "description":self.redactor.text(description, 1200),
+                    "inputSchema":schema
+                });
+                if serialized_len_within(&entry, CATALOG_LIMIT).is_some() {
+                    self.tools.insert(name, entry);
+                }
             }
             if self.tools.len() >= MAX_TOOLS {
                 break;
@@ -293,22 +308,46 @@ impl Connection {
             .await
             .map_err(|_| "MCP 工具调用超时；操作可能已经在服务端执行，请勿自动重试")?
             .map_err(|_| "MCP 工具调用失败；请检查服务状态")?;
-        let mut text = result
-            .content
-            .iter()
-            .map(|block| match block.as_text() {
-                Some(t) => clipped(&t.text, OUTPUT_LIMIT),
-                None => "[非文本内容已省略]".into(),
-            })
-            .take(128)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.is_empty() {
-            if let Some(v) = result.structured_content {
-                text = redact_json(v, &self.secrets).to_string();
+        // Aggregate the original (wire-bounded) response before credential matching.
+        // Per-block clipping could cut through a token; aggregating already
+        // expanded blocks before the final cap also allowed high peak memory.
+        let mut raw = String::new();
+        let mut overflow = false;
+        for (index, block) in result.content.iter().enumerate() {
+            let text = block
+                .as_text()
+                .map(|text| text.text.as_str())
+                .unwrap_or("[非文本内容已省略]");
+            if raw
+                .len()
+                .saturating_add(text.len())
+                .saturating_add(usize::from(index > 0))
+                > MAX_RAW_OUTPUT
+            {
+                overflow = true;
+                break;
             }
+            if index > 0 {
+                raw.push('\n');
+            }
+            raw.push_str(text);
         }
-        let text = clipped(&redact(&text, &self.secrets), OUTPUT_LIMIT);
+        let text = if overflow {
+            // Dropping the whole oversized response is safer than returning
+            // an unmasked credential prefix cut at the raw byte boundary.
+            OMITTED_OUTPUT.to_owned()
+        } else if raw.is_empty() {
+            match result.structured_content {
+                Some(value) => self
+                    .redactor
+                    .json(value, OUTPUT_LIMIT)
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| OMITTED_OUTPUT.to_owned()),
+                None => String::new(),
+            }
+        } else {
+            self.redactor.text(&raw, OUTPUT_LIMIT)
+        };
         if result.is_error == Some(true) {
             Err(format!("MCP 返回错误：{text}"))
         } else {

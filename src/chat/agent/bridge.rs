@@ -322,7 +322,7 @@ impl Bridge {
             || server.len() > 128
             || tool.is_empty()
             || tool.len() > 128
-            || arguments.to_string().len() > 64 * 1024
+            || !crate::extensions::args_within_limit(&arguments)
             || (!arguments.is_object() && !arguments.is_null())
         {
             return Err(ToolError::Failed("MCP 工具名称或参数无效".into()));

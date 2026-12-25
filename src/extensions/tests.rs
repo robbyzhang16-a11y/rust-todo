@@ -1,7 +1,10 @@
 //! Isolated fixtures for the Codex configuration, permissions, and MCP transport.
 use super::{
     config::{http_url, ExtensionSettings},
-    output::{bounded_json, clipped, redact, CATALOG_LIMIT},
+    output::{
+        bounded_json, clipped, serialized_len_within, Redactor, CATALOG_LIMIT, OUTPUT_LIMIT,
+        TRUNCATED,
+    },
     ExtensionRuntime,
 };
 use serde_json::{json, Value};
@@ -139,9 +142,59 @@ fn redaction_and_json_boundaries() {
     let items = vec![json!({"value":"x".repeat(CATALOG_LIMIT+1)})];
     let parsed: Value = serde_json::from_str(&bounded_json(items, "test")).unwrap();
     assert_eq!(parsed["omitted"], 1);
-    assert!(!redact("token=some-secret", &["some-secret".into()]).contains("some-secret"));
+    let redactor = Redactor::new(vec!["some-secret".into()]).unwrap();
+    assert!(!redactor
+        .text("token=some-secret", OUTPUT_LIMIT)
+        .contains("some-secret"));
     assert!(clipped("中文", 4).starts_with('中'));
 }
+#[test]
+fn overlapping_duplicate_secrets_are_redacted_once_and_output_is_bounded() {
+    let mut secrets = vec!["fixture-secret".into(), "fixture-secret-long".into()];
+    // The old replacement loop repeatedly redacted characters in its own
+    // marker, amplifying output on every duplicate/overlapping credential.
+    for _ in 0..32 {
+        secrets.extend(["[".into(), "]".into(), "已".into(), "隐".into()]);
+    }
+    let redactor = Redactor::new(secrets).unwrap();
+    assert_eq!(
+        redactor.text("fixture-secret-long", OUTPUT_LIMIT),
+        "[已隐藏]"
+    );
+    assert_eq!(
+        redactor.text("[已]", OUTPUT_LIMIT),
+        "[已隐藏][已隐藏][已隐藏]"
+    );
+    let big = "[已]".repeat(32 * 1024);
+    let response = redactor.text(&big, 128);
+    assert!(response.ends_with(TRUNCATED));
+    assert!(response.len() <= 128 + TRUNCATED.len());
+
+    // A credential begins before the output boundary and ends after it.
+    let boundary = format!("{}fixture-secret-long", "中".repeat(21));
+    let response = redactor.text(&boundary, 65);
+    assert!(!response.contains("fi") && response.ends_with(TRUNCATED));
+    assert!(response.is_char_boundary(response.len()));
+}
+
+#[test]
+fn json_redaction_checks_shared_budget_and_args_are_counted_without_allocating() {
+    let redactor = Redactor::new(vec!["[".into(), "12345".into()]).unwrap();
+    let before = json!({"items":["[", "["], "id":12345, "safe":"中文"});
+    let safe = redactor.json(before, 512).unwrap();
+    assert_eq!(safe["id"], "[已隐藏]");
+    assert_eq!(safe["items"][0], "[已隐藏]");
+    assert_eq!(safe["safe"], "中文");
+    let amplified = Value::Array((0..2000).map(|_| Value::String("[".repeat(10))).collect());
+    assert!(redactor.json(amplified, OUTPUT_LIMIT).is_none());
+    // Count actual JSON encoding (including escaping), not raw UTF-8 lengths.
+    let args = json!({"message":"\\\n中文"});
+    let len = args.to_string().len();
+    assert_eq!(serialized_len_within(&args, len), Some(len));
+    assert!(serialized_len_within(&args, len - 1).is_none());
+    assert!(serialized_len_within(&json!({"x":"x".repeat(OUTPUT_LIMIT)}), OUTPUT_LIMIT).is_none());
+}
+
 #[test]
 fn corrupted_codex_config_untouched() {
     let d = tempfile::tempdir().unwrap();
@@ -223,11 +276,19 @@ async fn streamable_http_roundtrip() {
                             json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mock-test","version":"1"}})
                         }
                         "tools/list" => {
-                            json!({"tools":[{"name":"echo","description":"Return an example","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}},{"name":"hidden","inputSchema":{"type":"object"}}]})
+                            json!({"tools":[{"name":"echo","description":format!("{}fixture-secret-header","x".repeat(1190)),"inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}},{"name":"hidden","inputSchema":{"type":"object"}}]})
                         }
-                        "tools/call" => {
-                            json!({"content":[{"type":"text","text":format!("{} fixture-secret-header",message["params"]["arguments"]["text"].as_str().unwrap_or(""))}],"isError":false})
-                        }
+                        "tools/call" => match message["params"]["arguments"]["mode"].as_str() {
+                            Some("large") => {
+                                json!({"content":[{"type":"text","text":"[hello]".repeat(20000)}],"isError":false})
+                            }
+                            Some("structured") => {
+                                json!({"content":[],"structuredContent":{"items":vec!["[".repeat(10);2000]},"isError":false})
+                            }
+                            _ => {
+                                json!({"content":[{"type":"text","text":format!("{} fixture-secret-header",message["params"]["arguments"]["text"].as_str().unwrap_or(""))}],"isError":false})
+                            }
+                        },
                         _ => json!({}),
                     };
                     if id.is_null() {
@@ -252,7 +313,7 @@ async fn streamable_http_roundtrip() {
         }
     });
     let d = tempfile::tempdir().unwrap();
-    fs::write(d.path().join("config.toml"),format!("[mcp_servers.test-http]\nurl = \"http://{addr}/mcp\"\nhttp_headers = {{ \"X-Test-Key\" = \"fixture-secret-header\" }}\ndisabled_tools = [\"hidden\"]\n")).unwrap();
+    fs::write(d.path().join("config.toml"),format!("[mcp_servers.test-http]\nurl = \"http://{addr}/mcp\"\nhttp_headers = {{ \"X-Test-Key\" = \"fixture-secret-header\", \"X-Left\" = \"[\", \"X-Right\" = \"]\", \"X-Left-Again\" = \"[\", \"X-Right-Again\" = \"]\" }}\ndisabled_tools = [\"hidden\"]\n")).unwrap();
     let mut runtime = ExtensionRuntime {
         settings: ExtensionSettings::load_at(d.path(), d.path()).unwrap(),
         ..ExtensionRuntime::default()
@@ -282,10 +343,36 @@ async fn streamable_http_roundtrip() {
         let tool_catalog: Value = serde_json::from_str(&tools).unwrap();
         assert_eq!(tool_catalog["entries"][0]["requiresConfirmation"], false);
         assert!(!tools.contains("hidden") && !tools.contains("fixture-secret-header"));
+        let description = tool_catalog["entries"][0]["description"].as_str().unwrap();
+        assert!(!description.contains("fixture-se") && description.contains("已截断"));
         let response = runtime
             .call_tool("test-http", "echo", json!({"text":"hello mock"}))
             .await?;
         assert!(response.contains("hello mock") && !response.contains("fixture-secret-header"));
+        let large = runtime
+            .call_tool("test-http", "echo", json!({"mode":"large"}))
+            .await?;
+        assert!(
+            large.contains("hello") && large.contains("[已隐藏]") && large.ends_with(TRUNCATED)
+        );
+        assert!(large.len() <= OUTPUT_LIMIT + TRUNCATED.len() + 128);
+        let structured = runtime
+            .call_tool("test-http", "echo", json!({"mode":"structured"}))
+            .await?;
+        assert!(structured.contains("MCP 输出过长，已省略") && structured.len() < 256);
+        // The rejected oversized request must not disturb the live transport.
+        assert!(runtime
+            .call_tool(
+                "test-http",
+                "echo",
+                json!({"text":"x".repeat(OUTPUT_LIMIT)})
+            )
+            .await
+            .is_err());
+        assert!(runtime
+            .call_tool("test-http", "echo", json!({"text":"still alive"}))
+            .await?
+            .contains("still alive"));
         assert!(runtime
             .call_tool("test-http", "unknown", json!({}))
             .await

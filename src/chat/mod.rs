@@ -58,6 +58,12 @@ pub struct ChatPanel {
     status: String,
     streaming: String,
     stopping: bool,
+    steering: bool,
+    run_ctx: Option<eframe::egui::Context>,
+    next_checkpoint: std::time::Instant,
+    checkpoint_dirty: bool,
+    checkpoint_draft: SessionDraft,
+
     active_id: u64,
     last_activity: i64,
     next_id: u64,
@@ -89,6 +95,7 @@ impl ChatPanel {
             log_error,
             persisted_drafts,
             corrupt_draft_recovery_failed,
+            recovered_run,
         } = history::load_sessions(&dir);
         let mut message = if log_error {
             "AI 会话读取失败，为保护原文件，本次不会覆盖。".into()
@@ -130,6 +137,12 @@ impl ChatPanel {
             status: String::new(),
             streaming: String::new(),
             stopping: false,
+            steering: false,
+            run_ctx: None,
+            next_checkpoint: std::time::Instant::now(),
+            checkpoint_dirty: false,
+            checkpoint_draft: SessionDraft::default(),
+
             active_id: active.id,
             last_activity: active.last_activity,
             next_id,
@@ -144,6 +157,42 @@ impl ChatPanel {
             expanded_tools: HashSet::new(),
             open_task: None,
         };
+        if panel.log_error {
+            crate::diagnostics::record_error(
+                &panel.dir,
+                "AI 会话读取",
+                "会话文件无法解析；原文件已保留",
+                &[&panel.settings.api_key],
+            );
+        }
+        if let Some(e) = &panel.settings_error {
+            crate::diagnostics::record_error(
+                &panel.dir,
+                "AI 配置读取",
+                e,
+                &[&panel.settings.api_key],
+            );
+        }
+        if settings_recovery_failed {
+            crate::diagnostics::record_error(
+                &panel.dir,
+                "AI 配置恢复",
+                "无法恢复配置草稿；原文件已保留",
+                &[&panel.settings.api_key],
+            );
+        }
+        if corrupt_draft_recovery_failed {
+            crate::diagnostics::record_error(
+                &panel.dir,
+                "AI 草稿恢复",
+                "无法恢复输入草稿；原文件已保留",
+                &[&panel.settings.api_key],
+            );
+        }
+        if recovered_run {
+            panel.message = "已恢复上次中断的会话；未发送的插入消息已放回输入框。".into();
+            panel.save_log();
+        }
         panel.cleanup_history(now_seconds());
         panel
     }

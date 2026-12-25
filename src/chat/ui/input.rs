@@ -111,10 +111,10 @@ pub(in crate::chat) fn chat_input(
                 egui::Key::Enter,
             ))
             .desired_width(f32::INFINITY)
-            .desired_rows(3)
+            .desired_rows(2)
             .frame(false)
             .margin(egui::Margin::symmetric(1, 3))
-            .hint_text("输入消息…（Enter 发送）"),
+            .hint_text("向 AI 提问…（Enter 发送）"),
     );
     if enabled && *focus {
         input.request_focus();

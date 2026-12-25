@@ -1,16 +1,19 @@
 //! GUI-side conversation lifecycle, tool trace bookkeeping, and interruption.
-use super::bridge::{Bridge, ToolRequest, WorkerEvent};
-use super::worker::{build_user_prompt, run_agent};
+use super::bridge::{ToolRequest, WorkerEvent};
+use super::worker::{build_user_prompt, safe_error};
 use crate::chat::{
     abbrev,
-    history::{now_seconds, ChatLine, TaskCard, ToolTrace},
+    history::{append_marker, now_seconds, ChatLine, ChatLog, TaskCard, ToolTrace},
     ChatPanel,
 };
 use agentai::{Conversation, Message};
-use eframe::egui::Context;
 use serde_json::Value;
-use std::sync::{mpsc, Arc};
-use tokio::sync::oneshot;
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+const STEERING_INTERRUPTED: &str = "【收到新的用户消息，之前的生成已中断。已执行的操作不会撤销，继续前请核实当前状态，避免重复操作。】";
+const WORKER_INTERRUPTED: &str = "【AI 本次回复异常中断。外部操作可能已完成，继续前请核实。】";
 pub(in crate::chat) const UPDATE_INTERRUPTED: &str =
     "【自动更新：本次 AI 回复已中断。外部操作可能已完成，继续前请核实。】";
 fn tool_subject(args: &str) -> String {
@@ -36,6 +39,33 @@ fn tool_subject(args: &str) -> String {
         })
         .unwrap_or_default()
 }
+fn tool_failure_cause(result: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(result);
+    let text = match parsed.as_ref() {
+        Ok(Value::Object(fields)) => ["error", "exception", "message", "detail"]
+            .into_iter()
+            .find_map(|k| {
+                let v = fields.get(k)?;
+                v.as_str()
+                    .or_else(|| v.get("message").and_then(Value::as_str))
+            }),
+        Ok(Value::String(text)) => Some(text.as_str()),
+        Ok(_) => None,
+        Err(_) => Some(result),
+    };
+    let Some(line) = text.and_then(|s| s.lines().find(|l| !l.trim().is_empty())) else {
+        return "未提供结构化错误原因；完整结果见会话。".into();
+    };
+    // If a tool embeds a result document in its error, keep only the
+    // diagnostic prefix rather than the document itself.
+    let line = line.split(['{', '[']).next().unwrap_or("").trim();
+    if line.is_empty() {
+        return "错误内容为数据结构，未复制到诊断日志。".into();
+    }
+    // Do not truncate a credential before redaction: the logger redacts the
+    // complete extracted first line and applies its own bounded byte limit.
+    line.to_owned()
+}
 pub(in crate::chat) fn tool_name(name: &str) -> &str {
     match name {
         "list_tasks" => "查询任务",
@@ -59,107 +89,65 @@ impl ChatPanel {
     pub fn busy(&self) -> bool {
         self.rx.is_some()
     }
+    pub(crate) fn diagnostic_dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+    pub(crate) fn diagnostic_key(&self) -> &str {
+        &self.settings.api_key
+    }
+    pub fn queued_message_count(&self) -> usize {
+        self.log.queued.len()
+    }
     pub fn has_pending_approval(&self) -> bool {
         !self.pending.is_empty()
     }
-    pub(in crate::chat) fn send(&mut self, ctx: &Context) {
-        self.recall.reset();
-        self.editing = None;
-        if self.busy() || (self.input.trim().is_empty() && self.references.is_empty()) {
-            return;
+    /// Snapshot only already-produced data, never execute recovered tools.
+    pub(in crate::chat) fn active_checkpoint(&self) -> ChatLog {
+        let mut log = self.log.clone();
+        if let Some(progress) = &self.run_progress {
+            log.conversation.append_interrupted(progress);
         }
-        if self.log_error {
-            self.message = "会话文件无法读取，请备份或移走 ai-chat.json 后重启。".into();
-            return;
-        }
-        let endpoint = match self.settings.endpoint() {
-            Ok(u) => u,
-            Err(e) => {
-                self.message = e;
-                self.settings_request = true;
-                return;
+        if log.conversation.messages.len() == self.log.conversation.messages.len() {
+            if let Some(line) = log.lines.iter().rev().find(|l| l.role == "user") {
+                log.conversation
+                    .messages
+                    .push(Message::user(build_user_prompt(
+                        &line.text,
+                        &line.references,
+                    )));
             }
-        };
-        // Never silently send a previous provider's history to a different endpoint/model.
-        if !self.log.conversation.messages.is_empty()
-            && (self.log.endpoint != endpoint || self.log.model != self.settings.model.trim())
-        {
-            self.message = "端点或模型已更改，请先新建对话再发送。".into();
-            return;
-        }
-        let message = std::mem::take(&mut self.input);
-        let references = std::mem::take(&mut self.references);
-        let prompt = build_user_prompt(&message, &references);
-        let prior_endpoint = std::mem::replace(&mut self.log.endpoint, endpoint);
-        let prior_model = std::mem::replace(&mut self.log.model, self.settings.model.trim().into());
-        let prior_activity = self.last_activity;
-        let prior_failed = self.log_save_failed;
-        self.log.lines.push(ChatLine {
-            role: "user".into(),
-            text: message,
-            references,
-            trace: None,
-        });
-        self.last_activity = now_seconds();
-        if !self.save_log() {
-            let line = self.log.lines.pop().expect("new user message");
-            self.input = line.text;
-            self.references = line.references;
-            self.log.endpoint = prior_endpoint;
-            self.log.model = prior_model;
-            self.last_activity = prior_activity;
-            self.log_save_failed = prior_failed;
-            return;
-        }
-        self.start_worker(ctx, prompt);
-    }
-    pub(in crate::chat) fn start_worker(&mut self, ctx: &Context, prompt: String) {
-        let (tx, rx) = mpsc::channel();
-        let (stop, stop_rx) = oneshot::channel();
-        let bridge = Bridge {
-            tx,
-            ctx: ctx.clone(),
-            extensions: Arc::new(tokio::sync::Mutex::new(
-                crate::extensions::ExtensionRuntime::load(&self.dir, self.settings.full_access),
-            )),
-        };
-        let settings = self.settings.clone();
-        let history = self.log.conversation.clone();
-        self.rx = Some(rx);
-        self.cancel = Some(stop);
-        self.run_progress = None;
-        self.stopping = false;
-        self.streaming.clear();
-        self.status = "正在连接模型…".into();
-        self.message.clear();
-        std::thread::spawn(move || {
-            match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt.block_on(async {
-                    let extensions = bridge.extensions.clone();
-                    run_agent(settings, history, prompt, bridge, stop_rx).await;
-                    extensions.lock().await.shutdown().await;
-                }),
-                Err(e) => bridge.emit(WorkerEvent::Done(
-                    history,
-                    None,
-                    Some(format!("启动 AI 失败：{e}")),
-                )),
+            if !self.streaming.is_empty() {
+                log.conversation
+                    .messages
+                    .push(Message::assistant(self.streaming.clone()));
             }
-        });
-    }
-    pub(in crate::chat) fn cancel_run(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
         }
-        self.stopping = true;
-        self.status = "正在停止…".into();
-        for req in self.pending.drain(..).chain(self.ready.drain(..)) {
-            req.finish(Err("用户取消".into()));
+        let visible = self
+            .run_progress
+            .as_ref()
+            .map(|p| {
+                p.new_messages()
+                    .iter()
+                    .filter(|m| m.role == agentai::Role::Assistant)
+                    .filter_map(|m| m.text())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default();
+        let text = if visible.len() > self.streaming.len() && visible.starts_with(&self.streaming) {
+            visible
+        } else {
+            self.streaming.clone()
+        };
+        if !text.is_empty() {
+            log.lines.push(ChatLine {
+                role: "assistant".into(),
+                text,
+                references: vec![],
+                trace: None,
+            });
         }
+        log
     }
     /// Stop active requests immediately and snapshot only the progress received.
     pub(in crate::chat) fn interrupt_for_update(&mut self) {
@@ -268,6 +256,8 @@ impl ChatPanel {
                 self.last_activity = now_seconds();
             }
             self.run_progress = None;
+            self.log.in_flight = false;
+            self.run_ctx = None;
             self.stopping = false;
             self.status.clear();
             self.streaming.clear();
@@ -295,6 +285,11 @@ impl ChatPanel {
         answer: Option<String>,
         error: Option<String>,
     ) {
+        if error.is_some() && conversation.messages.len() == self.log.conversation.messages.len() {
+            if let Some(progress) = &self.run_progress {
+                conversation.append_interrupted(progress);
+            }
+        }
         let text = if self.streaming.is_empty() {
             answer.unwrap_or_default()
         } else {
@@ -318,9 +313,15 @@ impl ChatPanel {
                     &line.text,
                     &line.references,
                 )));
+                if let Some(assistant) = self.log.lines.last().filter(|l| l.role == "assistant") {
+                    conversation
+                        .messages
+                        .push(Message::assistant(assistant.text.clone()));
+                }
             }
         }
         self.log.conversation = conversation;
+        self.log.in_flight = false;
         self.rx = None;
         self.cancel = None;
         self.run_progress = None;
@@ -328,7 +329,9 @@ impl ChatPanel {
         self.pending.clear();
         self.ready.clear();
         self.status.clear();
-        self.message = error.unwrap_or_default();
+        self.message = error
+            .map(|e| safe_error(e, &self.settings.api_key))
+            .unwrap_or_default();
     }
     pub fn take_ready(&mut self) -> Vec<ToolRequest> {
         std::mem::take(&mut self.ready)
@@ -341,37 +344,51 @@ impl ChatPanel {
             }
             self.cleanup_history(now);
         }
-        loop {
+        let mut checkpoint = false;
+        for _ in 0..256 {
             let event = match self.rx.as_ref().map(|rx| rx.try_recv()) {
                 Some(Ok(e)) => e,
                 Some(Err(mpsc::TryRecvError::Empty)) | None => break,
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                    self.rx = None;
-                    self.cancel = None;
-                    self.message = "AI 连接已结束".into();
+                    let history = self.log.conversation.clone();
+                    self.handle_worker_end(history, None, Some("AI 工作线程连接意外结束".into()));
                     break;
                 }
             };
             match event {
-                WorkerEvent::Progress(progress) => self.run_progress = Some(progress),
+                WorkerEvent::Progress(progress) => {
+                    self.run_progress = Some(progress);
+                    checkpoint = true;
+                }
                 WorkerEvent::Text(t) => {
                     self.streaming.push_str(&t);
-                    self.status = "正在生成…".into();
+                    self.checkpoint_dirty = true;
+                    if !self.stopping {
+                        self.status = "正在生成…".into();
+                    }
                 }
                 WorkerEvent::ToolStarted {
                     call_id,
                     name,
                     args,
-                } => self.record_tool_start(call_id, name, args),
+                } => {
+                    self.record_tool_start(call_id, name, args);
+                    checkpoint = true;
+                }
                 WorkerEvent::ToolFinished {
                     call_id,
                     name,
                     result,
                     failed,
-                } => self.record_tool_finish(call_id, name, result, failed),
+                } => {
+                    self.record_tool_finish(call_id, name, result, failed);
+                    checkpoint = true;
+                }
                 WorkerEvent::Request(req) => {
                     if self.stopping {
                         req.finish(Err("用户取消".into()));
+                    } else if !self.save_log() {
+                        req.finish(Err("无法保存工具执行前的会话检查点，操作已取消".into()));
                     } else if req.op.requires_approval(self.settings.full_access) {
                         self.pending.push_back(req);
                         self.status = "等待确认操作".into();
@@ -381,11 +398,58 @@ impl ChatPanel {
                     }
                 }
                 WorkerEvent::Done(conversation, answer, error) => {
-                    self.finish_worker(conversation, answer, error);
-                    self.save_log();
+                    self.handle_worker_end(conversation, answer, error);
                     break;
                 }
             }
+        }
+        if self.busy() {
+            let now = Instant::now();
+            if checkpoint || now >= self.next_checkpoint {
+                let draft_changed = self.checkpoint_draft.input
+                    != self.recall.persisted_input(&self.input)
+                    || self.checkpoint_draft.references != self.references;
+                if checkpoint || self.checkpoint_dirty || draft_changed || self.log_save_failed {
+                    self.save_log();
+                }
+                self.next_checkpoint = now + Duration::from_secs(1);
+            }
+            if let Some(ctx) = &self.run_ctx {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+    }
+    fn handle_worker_end(
+        &mut self,
+        conversation: Conversation,
+        answer: Option<String>,
+        error: Option<String>,
+    ) {
+        let steering = self.steering && !self.log.queued.is_empty();
+        let failed = error.is_some();
+        if let Some(e) = error.as_ref().filter(|e| e.as_str() != "已停止") {
+            crate::diagnostics::record_error(&self.dir, "AI 生成", e, &[&self.settings.api_key]);
+        }
+        self.finish_worker(conversation, answer, error);
+        self.steering = false;
+        if failed {
+            append_marker(
+                &mut self.log,
+                if steering {
+                    STEERING_INTERRUPTED
+                } else {
+                    WORKER_INTERRUPTED
+                },
+            );
+        }
+        if steering {
+            // The latest explicit message is evaluated now, rather than
+            // waiting until the original task completes.
+            self.resume_steering();
+        } else {
+            self.return_queued_to_draft();
+            self.run_ctx = None;
+            self.save_log();
         }
     }
     pub fn take_open_task(&mut self) -> Option<u64> {
@@ -422,6 +486,19 @@ impl ChatPanel {
         result: String,
         failed: bool,
     ) {
+        if failed {
+            // Only extract explicitly identified error/exception/message
+            // fields or a bounded first line of an error string. Never copy
+            // full result objects, rows or successful tool payloads.
+            let cause = tool_failure_cause(&result);
+            let detail = format!("工具 {} 返回失败：{}", tool_name(&name), cause);
+            crate::diagnostics::record_error(
+                &self.dir,
+                "AI 工具调用",
+                &detail,
+                &[&self.settings.api_key],
+            );
+        }
         let ending = if failed { "未完成" } else { "已完成" };
         self.status = format!("{} · {ending}", tool_name(&name));
         let parsed: Option<Value> = serde_json::from_str(&result).ok();
@@ -477,3 +554,7 @@ impl ChatPanel {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod tests;

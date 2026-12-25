@@ -1,5 +1,6 @@
 //! AI runtime facade: tool bridge, isolated worker and UI-thread lifecycle.
 mod bridge;
+mod dispatch;
 mod lifecycle;
 mod worker;
 #[cfg(test)]

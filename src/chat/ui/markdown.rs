@@ -86,13 +86,15 @@ pub(in crate::chat) fn render_code_block(
     code: &str,
 ) {
     let width = ui.available_width().max(36.);
+    let (shown, truncated) = code_preview(code);
     Frame::new()
-        .fill(Color32::from_rgb(245, 245, 243))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(11, 8))
+        .fill(Color32::from_rgb(246, 247, 248))
+        .stroke(Stroke::new(1_f32, LINE))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(9, 7))
         .show(ui, |ui| {
-            ui.set_min_width((width - 22.).max(14.));
-            ui.set_max_width((width - 22.).max(14.));
+            ui.set_min_width((width - 20.).max(14.));
+            ui.set_max_width((width - 20.).max(14.));
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(abbrev(language, 30))
@@ -112,8 +114,8 @@ pub(in crate::chat) fn render_code_block(
                     }
                 });
             });
-            ui.add_space(5.);
-            let avail = ui.available_width();
+            ui.add_space(3.);
+            let avail = ui.available_width().max(1.);
             egui::ScrollArea::horizontal()
                 .id_salt(("chat-code", index))
                 .auto_shrink([false, true])
@@ -121,18 +123,53 @@ pub(in crate::chat) fn render_code_block(
                 .show(ui, |ui| {
                     // A trailing LF is part of the clipboard text but not an extra
                     // empty visible row. Keep all other whitespace and line breaks.
-                    let shown = code.strip_suffix('\n').unwrap_or(code);
                     ui.add(
-                        egui::Label::new(RichText::new(shown).monospace().size(12.5).color(TEXT))
+                        egui::Label::new(RichText::new(&shown).monospace().size(12.5).color(TEXT))
                             .extend()
                             .selectable(true),
                     );
                 });
+            if truncated {
+                ui.label(
+                    RichText::new("代码预览已截断，点击复制获取完整代码")
+                        .size(11.)
+                        .color(MUTED),
+                );
+            }
         });
 }
+
+// Avoid enormous horizontal galleys (for example a single generated JSON line)
+// and giant code meshes. The original code is always copied, not this preview.
+fn code_preview(code: &str) -> (String, bool) {
+    let source = code.strip_suffix('\n').unwrap_or(code);
+    let mut lines = source.split('\n');
+    let mut output = String::new();
+    let mut truncated = false;
+    for i in 0..180 {
+        let Some(line) = lines.next() else {
+            break;
+        };
+        if i > 0 {
+            output.push('\n');
+        }
+        let preview = abbrev(line, 1000);
+        truncated |= line.chars().nth(1000).is_some();
+        output.push_str(&preview);
+    }
+    truncated |= lines.next().is_some();
+    (output, truncated)
+}
+
 fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
     use egui::text::{LayoutJob, TextFormat};
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    // More cells would create enormous tables and off-screen meshes on each frame.
+    // Keep a bounded preview while retaining the exact Markdown for copy.
+    const MAX_ROWS: usize = 96;
+    const MAX_COLS: usize = 24;
+    const MAX_CELL_BYTES: usize = 1200;
+    let mut truncated = false;
     let mut rows: Vec<Vec<LayoutJob>> = vec![];
     let mut row = vec![];
     let mut cell = LayoutJob::default();
@@ -147,7 +184,17 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
                   strong: bool,
                   italic: bool,
                   strike: bool,
-                  code: bool| {
+                  code: bool,
+                  truncated: &mut bool| {
+        let remaining = MAX_CELL_BYTES.saturating_sub(job.text.len());
+        if remaining == 0 {
+            *truncated = true;
+            return;
+        }
+        let mut end = t.len().min(remaining);
+        while !t.is_char_boundary(end) {
+            end -= 1;
+        }
         let fmt = TextFormat {
             font_id: if header || strong {
                 heading(12.5)
@@ -167,7 +214,11 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
             line_height: Some(19.),
             ..Default::default()
         };
-        job.append(t, 0., fmt);
+        job.append(&t[..end], 0., fmt.clone());
+        if end < t.len() {
+            *truncated = true;
+            job.append("…", 0., fmt);
+        }
     };
     for ev in Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH) {
         match ev {
@@ -180,18 +231,32 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
                 strike = false;
             }
             Event::End(TagEnd::TableCell) => {
-                row.push(std::mem::take(&mut cell));
+                if row.len() < MAX_COLS {
+                    row.push(std::mem::take(&mut cell));
+                } else {
+                    truncated = true;
+                }
                 active = false;
             }
             Event::End(TagEnd::TableHead) => {
                 header = false;
                 if !row.is_empty() {
-                    rows.push(std::mem::take(&mut row));
+                    if rows.len() < MAX_ROWS {
+                        rows.push(std::mem::take(&mut row));
+                    } else {
+                        truncated = true;
+                        row.clear();
+                    }
                 }
             }
             Event::End(TagEnd::TableRow) => {
                 if !row.is_empty() {
-                    rows.push(std::mem::take(&mut row));
+                    if rows.len() < MAX_ROWS {
+                        rows.push(std::mem::take(&mut row));
+                    } else {
+                        truncated = true;
+                        row.clear();
+                    }
                 }
             }
             Event::Start(Tag::Strong) => strong = true,
@@ -200,18 +265,45 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
             Event::End(TagEnd::Emphasis) => italic = false,
             Event::Start(Tag::Strikethrough) => strike = true,
             Event::End(TagEnd::Strikethrough) => strike = false,
-            Event::Text(t) if active => {
-                append(&mut cell, &t, header, strong, italic, strike, false)
-            }
-            Event::Code(t) if active => append(&mut cell, &t, header, strong, italic, strike, true),
-            Event::SoftBreak | Event::HardBreak if active => {
-                append(&mut cell, "\n", header, strong, italic, strike, false)
-            }
+            Event::Text(t) if active => append(
+                &mut cell,
+                &t,
+                header,
+                strong,
+                italic,
+                strike,
+                false,
+                &mut truncated,
+            ),
+            Event::Code(t) if active => append(
+                &mut cell,
+                &t,
+                header,
+                strong,
+                italic,
+                strike,
+                true,
+                &mut truncated,
+            ),
+            Event::SoftBreak | Event::HardBreak if active => append(
+                &mut cell,
+                "\n",
+                header,
+                strong,
+                italic,
+                strike,
+                false,
+                &mut truncated,
+            ),
             _ => {}
         }
     }
     if !row.is_empty() {
-        rows.push(row);
+        if rows.len() < MAX_ROWS {
+            rows.push(row);
+        } else {
+            truncated = true;
+        }
     }
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if cols == 0 {
@@ -223,6 +315,20 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
             let measured = ui.painter().layout_job(cell.clone()).size().x;
             widths[i] = widths[i].max((measured + 18.).clamp(64., 224.));
         }
+    }
+    if truncated {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("表格预览已截断").size(11.).color(MUTED));
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("复制完整表格").size(11.).color(MUTED))
+                        .frame(false),
+                )
+                .clicked()
+            {
+                ui.ctx().copy_text(text.to_owned());
+            }
+        });
     }
     let avail = ui.available_width().max(64.);
     let sum: f32 = widths.iter().sum();
@@ -309,5 +415,16 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
         });
 }
 
-// Shift+Enter inserts a newline. Plain Enter sends, but never send when an IME
-// candidate is being composed or committed (Chinese/Japanese input).
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    #[test]
+    fn huge_code_preview_caps_lines_and_unicode_columns() {
+        let source = format!("{}\n{}", "测🙂".repeat(5_000), "x\n".repeat(1_000));
+        let (preview, truncated) = code_preview(&source);
+        assert!(truncated);
+        assert!(preview.lines().count() <= 180);
+        assert!(preview.lines().all(|line| line.chars().count() <= 1001));
+        assert_eq!(code_preview("abc\ndef\n"), ("abc\ndef".into(), false));
+    }
+}

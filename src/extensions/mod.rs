@@ -11,5 +11,11 @@ mod ui;
 pub use runtime::ExtensionRuntime;
 pub use ui::ExtensionPanel;
 
+/// Check incoming tool arguments before an approval card or transport allocates
+/// an encoded copy. The runtime enforces the same cap independently.
+pub(crate) fn args_within_limit(args: &serde_json::Value) -> bool {
+    output::serialized_len_within(args, 64 * 1024).is_some()
+}
+
 #[cfg(test)]
 mod tests;

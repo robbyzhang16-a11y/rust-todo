@@ -1,0 +1,230 @@
+//! Docked Chat composer with compact context, approval, status and steering controls.
+use super::{
+    chat_column,
+    input::{chat_input, recall_input},
+    widgets::{chat_icon, paint_note_icon, reference_label, reference_tooltip, Icon},
+};
+use crate::chat::{history::ChatReference, ChatPanel};
+use crate::theme::{action_button, heading, BG, BLUE, LINE, MUTED, RED, SELECT_ROW, TEXT};
+use eframe::egui::{self, Align, Color32, Context, Frame, Layout, RichText, Sense, Stroke, Vec2};
+
+impl ChatPanel {
+    pub(super) fn show_composer(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        // Allocate the bottom dock first; history scrolls without moving the controls.
+        egui::TopBottomPanel::bottom("chat-composer")
+            .resizable(false)
+            .frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(0, 4)))
+            .show_inside(ui, |ui| {
+                chat_column(ui, |ui| {
+                    self.show_approval(ui);
+                    self.show_error(ui);
+                    let busy = self.busy();
+                    if busy {
+                        ui.horizontal_wrapped(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3., BLUE);
+                            let status = if self.status.is_empty() { "正在生成…" } else { &self.status };
+                            ui.label(RichText::new(status).size(11.5).color(MUTED));
+                            let queued = self.queued_message_count();
+                            if queued > 0 {
+                                ui.label(RichText::new(format!("{queued} 条追加消息")).size(11.).color(BLUE));
+                            }
+                        });
+                        ui.add_space(2.);
+                    }
+                    Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1_f32, Color32::from_rgb(215, 218, 222)))
+                        .corner_radius(9)
+                        .inner_margin(egui::Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            self.show_references(ui);
+                            let send_key = egui::ScrollArea::vertical()
+                                .id_salt("chat-composer-input-scroll")
+                                .max_height(138.)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    let messages = self.recalled_messages();
+                                    recall_input(ui, &mut self.input, &mut self.recall, &messages, self.input_ime);
+                                    chat_input(ui, &mut self.input, true, &mut self.input_ime, &mut self.focus_input, !self.references.is_empty())
+                                }).inner;
+                            ui.add_space(2.);
+                            ui.separator();
+                            let mut send = false;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                                let buttons_width = if busy { 62. } else { 30. };
+                                let width = (ui.available_width() - buttons_width - 4.).max(40.);
+                                ui.allocate_ui_with_layout(Vec2::new(width, 28.), Layout::left_to_right(Align::Center), |ui| {
+                                    ui.set_width(width);
+                                    let model = if self.settings.model.trim().is_empty() { "未配置模型" } else { &self.settings.model };
+                                    let permission = if self.settings.full_access { "Full Access" } else { "确认模式" };
+                                    let permission_width = ui.painter().layout_no_wrap(permission.into(), egui::FontId::proportional(11.), MUTED).size().x;
+                                    let model_width = (ui.available_width() - permission_width - 7.).max(18.).min(210.);
+                                    let label = ui.add_sized(Vec2::new(model_width, 20.), egui::Label::new(RichText::new(model).size(11.5).color(MUTED)).truncate().sense(Sense::click()))
+                                        .on_hover_text(format!("{model} · 统一设置"));
+                                    if label.clicked() && !busy { self.settings_request = true; }
+                                    ui.label(RichText::new(permission).size(11.).color(MUTED))
+                                        .on_hover_text("适用于 Todo / Note / Project 和已启用的 MCP 工具；可在统一设置修改");
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let can_send = !self.input.trim().is_empty() || !self.references.is_empty();
+                                    send = chat_icon(ui, Icon::Send, can_send, if busy { "追加消息（Enter）" } else { "发送（Enter）" }).clicked();
+                                    if busy && chat_icon(ui, Icon::Stop, true, "停止生成").clicked() {
+                                        self.cancel_run();
+                                    }
+                                });
+                            });
+                            if send || send_key { self.send(ctx); }
+                        });
+                });
+            });
+    }
+
+    fn show_approval(&mut self, ui: &mut egui::Ui) {
+        let Some(req) = self.pending.front() else {
+            return;
+        };
+        let detail = req.op.details();
+        Frame::new()
+            .fill(BG)
+            .stroke(Stroke::new(1_f32, LINE))
+            .corner_radius(6)
+            .inner_margin(7)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("确认操作").font(heading(12.)).color(TEXT));
+                egui::ScrollArea::vertical()
+                    .id_salt("tool-confirm")
+                    .max_height(85.)
+                    .show(ui, |ui| {
+                        ui.label(&detail);
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("拒绝").clicked() {
+                        if let Some(r) = self.pending.pop_front() {
+                            r.finish(Err("用户拒绝本次写操作".into()));
+                        }
+                    }
+                    if ui.add(action_button("确认执行")).clicked() {
+                        if let Some(r) = self.pending.pop_front() {
+                            self.ready.push(r);
+                        }
+                    }
+                });
+            });
+        ui.add_space(4.);
+    }
+
+    fn show_error(&self, ui: &mut egui::Ui) {
+        if self.message.is_empty() {
+            return;
+        }
+        Frame::new()
+            .fill(Color32::from_rgb(252, 245, 243))
+            .stroke(Stroke::new(1_f32, Color32::from_rgb(237, 218, 211)))
+            .corner_radius(6)
+            .inner_margin(7)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("发生错误").size(11.5).color(RED).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("复制错误日志").size(11.).color(RED),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.copy_diagnostics(ui.ctx());
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("chat-errors")
+                    .max_height(82.)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&self.message).size(12.).color(RED))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
+            });
+        ui.add_space(4.);
+    }
+
+    fn show_references(&mut self, ui: &mut egui::Ui) {
+        if self.references.is_empty() {
+            return;
+        }
+        let mut remove = None;
+        egui::ScrollArea::vertical()
+            .id_salt("composer-refs")
+            .max_height(72.)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4., 3.);
+                    for (index, reference) in self.references.iter().enumerate() {
+                        ui.push_id(index, |ui| {
+                            Frame::new()
+                                .fill(SELECT_ROW)
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        match reference {
+                                            ChatReference::Note(_) => paint_note_icon(ui, BLUE),
+                                            ChatReference::Project(_) => {
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    Vec2::new(14., 13.),
+                                                    Sense::hover(),
+                                                );
+                                                let p = ui.painter();
+                                                let a = r.left_top();
+                                                let stroke = Stroke::new(1_f32, BLUE);
+                                                p.add(egui::Shape::closed_line(
+                                                    [
+                                                        (0., 2.),
+                                                        (5., 2.),
+                                                        (7., 4.),
+                                                        (14., 4.),
+                                                        (14., 12.),
+                                                        (0., 12.),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|(x, y)| a + Vec2::new(x, y))
+                                                    .collect(),
+                                                    stroke,
+                                                ));
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new(reference_label(reference))
+                                                .size(11.5)
+                                                .color(BLUE),
+                                        )
+                                        .on_hover_text(reference_tooltip(reference));
+                                        if chat_icon(ui, Icon::CloseSmall, true, "移除引用")
+                                            .clicked()
+                                        {
+                                            remove = Some(index);
+                                        }
+                                    });
+                                });
+                        });
+                    }
+                });
+            });
+        if let Some(index) = remove {
+            self.references.remove(index);
+        }
+        ui.add_space(3.);
+    }
+}

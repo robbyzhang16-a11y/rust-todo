@@ -66,7 +66,29 @@ pub(super) struct ChatLog {
     pub(super) endpoint: String,
     #[serde(default)]
     pub(super) model: String,
+    /// Durable in-flight marker; stored checkpoints are never resumed automatically.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) in_flight: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) queued: Vec<SessionDraft>,
 }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+pub(super) const CRASH_INTERRUPTED: &str =
+    "【上次运行意外中断。已保留可恢复的进度；外部操作可能已经完成，请先核实。】";
+pub(super) fn append_marker(log: &mut ChatLog, text: &str) {
+    log.lines.push(ChatLine {
+        role: "assistant".into(),
+        text: text.into(),
+        references: vec![],
+        trace: None,
+    });
+    log.conversation
+        .messages
+        .push(agentai::Message::assistant(text));
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ChatSession {
     pub(super) id: u64,
@@ -82,7 +104,7 @@ pub(super) struct ChatHistory {
     #[serde(default)]
     pub(super) drafts: HashMap<u64, SessionDraft>,
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SessionDraft {
     pub(super) input: String,
     pub(super) references: Vec<ChatReference>,
@@ -90,6 +112,25 @@ pub(super) struct SessionDraft {
 impl SessionDraft {
     pub(super) fn has_content(&self) -> bool {
         !self.input.is_empty() || !self.references.is_empty()
+    }
+}
+pub(super) fn merge_queued_drafts(current: &mut SessionDraft, queue: Vec<SessionDraft>) {
+    if queue.is_empty() {
+        return;
+    }
+    let original = std::mem::take(current);
+    for draft in queue.into_iter().chain(std::iter::once(original)) {
+        if !draft.input.is_empty() {
+            if !current.input.is_empty() {
+                current.input.push_str("\n\n");
+            }
+            current.input.push_str(&draft.input);
+        }
+        for reference in draft.references {
+            if !current.references.contains(&reference) {
+                current.references.push(reference);
+            }
+        }
     }
 }
 const CORRUPT_CHAT_RECOVERY_FILE: &str = "ai-chat-draft-recovery.json";
@@ -195,9 +236,10 @@ pub(super) struct LoadedHistory {
     pub(super) log_error: bool,
     pub(super) persisted_drafts: bool,
     pub(super) corrupt_draft_recovery_failed: bool,
+    pub(super) recovered_run: bool,
 }
 pub(super) fn load_sessions(dir: &Path) -> LoadedHistory {
-    let (active, sessions, next_id, mut drafts, log_error) =
+    let (mut active, sessions, next_id, mut drafts, log_error) =
         match load_history(&dir.join("ai-chat.json")) {
             Ok((active, sessions, next_id, drafts)) => (active, sessions, next_id, drafts, false),
             Err(_) => (
@@ -213,6 +255,25 @@ pub(super) fn load_sessions(dir: &Path) -> LoadedHistory {
             ),
         };
     let mut current = drafts.remove(&active.id).unwrap_or_default();
+    let recovered_run = active.log.in_flight || !active.log.queued.is_empty();
+    if active.log.in_flight {
+        active.log.in_flight = false;
+        for line in active
+            .log
+            .lines
+            .iter_mut()
+            .rev()
+            .take_while(|l| l.role != "user")
+        {
+            if let Some(t) = line.trace.as_mut().filter(|t| t.state == "running") {
+                t.state = "cancelled".into();
+                line.text = format!("{} · 已中断", crate::chat::agent::tool_name(&t.name));
+            }
+        }
+        append_marker(&mut active.log, CRASH_INTERRUPTED);
+    }
+    merge_queued_drafts(&mut current, std::mem::take(&mut active.log.queued));
+
     let persisted_drafts = current.has_content() || drafts.values().any(SessionDraft::has_content);
     let mut corrupt_draft_recovery_failed = false;
     // A pre-existing unreadable history is never replaced. Recover the
@@ -260,6 +321,7 @@ pub(super) fn load_sessions(dir: &Path) -> LoadedHistory {
         log_error,
         persisted_drafts,
         corrupt_draft_recovery_failed,
+        recovered_run,
     }
 }
 
@@ -267,6 +329,7 @@ impl ChatPanel {
     pub(super) fn has_composer_drafts(&self) -> bool {
         !self.recall.persisted_input(&self.input).is_empty()
             || !self.references.is_empty()
+            || !self.log.queued.is_empty()
             || self.drafts.values().any(SessionDraft::has_content)
     }
     pub(super) fn persist_chat_for_restart(&mut self) -> bool {
@@ -315,6 +378,7 @@ impl ChatPanel {
             sessions: Vec<SessionRef<'a>>,
             drafts: std::collections::BTreeMap<u64, &'a SessionDraft>,
         }
+        let checkpoint = self.log.in_flight.then(|| self.active_checkpoint());
         let sessions = self
             .sessions
             .iter()
@@ -326,7 +390,7 @@ impl ChatPanel {
             .chain(std::iter::once(SessionRef {
                 id: self.active_id,
                 last_activity: self.last_activity,
-                log: &self.log,
+                log: checkpoint.as_ref().unwrap_or(&self.log),
             }))
             .collect();
         let current = SessionDraft {
@@ -354,6 +418,8 @@ impl ChatPanel {
             Ok(()) => {
                 self.log_save_failed = false;
                 self.persisted_drafts = persisted_drafts;
+                self.checkpoint_dirty = false;
+                self.checkpoint_draft = current;
                 if self.message.starts_with("会话保存失败：") {
                     self.message.clear();
                 }
@@ -368,6 +434,12 @@ impl ChatPanel {
             }
             Err(e) => {
                 self.log_save_failed = true;
+                crate::diagnostics::record_error(
+                    &self.dir,
+                    "AI 会话保存",
+                    &e,
+                    &[&self.settings.api_key],
+                );
                 self.message = format!("会话保存失败：{e}");
                 false
             }

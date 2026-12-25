@@ -122,7 +122,12 @@ impl eframe::App for TodoApp {
         }
 
         for request in self.chat.take_ready() {
-            let result = self.agent_tool(request.op.clone());
+            // A panic in a local service must not crash the GUI or cause a
+            // possibly already-completed operation to be replayed.
+            let dir = self.chat.diagnostic_dir().to_path_buf();
+            let key = self.chat.diagnostic_key().to_owned();
+            let result =
+                crate::diagnostics::guard_tool(&dir, &key, || self.agent_tool(request.op.clone()));
             request.finish(result);
         }
         if ctx.input(|i| i.viewport().close_requested())

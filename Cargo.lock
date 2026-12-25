@@ -3016,9 +3016,10 @@ dependencies = [
 
 [[package]]
 name = "rust-todo"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "agentai",
+ "aho-corasick",
  "async-trait",
  "chrono",
  "eframe",
@@ -3026,6 +3027,7 @@ dependencies = [
  "futures-util",
  "portable-pty",
  "pulldown-cmark",
+ "regex",
  "reqwest",
  "rmcp",
  "schemars 1.2.3",

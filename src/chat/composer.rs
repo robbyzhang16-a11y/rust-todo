@@ -202,6 +202,7 @@ impl ChatPanel {
         let prompt = build_user_prompt(&line.text, &line.references);
         next.endpoint = endpoint;
         next.model = self.settings.model.trim().into();
+        next.in_flight = true;
         let old = std::mem::replace(&mut self.log, next);
         let activity = self.last_activity;
         self.last_activity = now_seconds();
@@ -286,6 +287,7 @@ mod tests {
             ],
             endpoint: "endpoint".into(),
             model: "model".into(),
+            ..Default::default()
         };
         let revised = log.revised(2, "edited".into()).unwrap();
         assert_eq!(revised.conversation.messages, prefix);
