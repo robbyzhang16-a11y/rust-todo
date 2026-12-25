@@ -120,7 +120,7 @@ impl ProjectPanel {
             dirty: false,
             next_save: None,
             error,
-            show_inherited: true,
+            show_inherited: false,
             clipboard: None,
             clipboard_notice: String::new(),
             paste_press_seen: false,
@@ -234,8 +234,38 @@ impl ProjectPanel {
             }
         }
     }
+    /// Intentional navigation cancels an invalid *uncommitted* property draft.
+    /// Valid drafts still autosave, and actual storage failures still block
+    /// navigation so that user data cannot be silently lost.
+    fn finish_for_navigation(&mut self) -> bool {
+        let invalid = self.draft.as_ref().is_some_and(|d| {
+            d.dirty()
+                && self
+                    .db
+                    .clone()
+                    .set_prop(d.target, d.saved_key.as_deref(), &d.key, &d.value)
+                    .is_err()
+        });
+        if !invalid || self.load_failed {
+            return self.flush();
+        }
+
+        // Never turn invalid text into a key or overwrite the last saved value.
+        // A recovered invalid draft may also have a sidecar; clear that only
+        // after saving other pending changes successfully.
+        let draft = self.draft.take();
+        self.next_save = None;
+        self.error = None;
+        if self.flush() && (!self.recovery_active || self.sync_recovery()) {
+            true
+        } else {
+            self.draft = draft;
+            false
+        }
+    }
+
     pub fn can_leave(&mut self) -> bool {
-        self.dialog.is_none() && self.flush()
+        self.dialog.is_none() && self.finish_for_navigation()
     }
     fn recovery_snapshot(&self) -> Recovery {
         Recovery {
@@ -334,7 +364,10 @@ impl ProjectPanel {
         Target::project(self.db.selected)
     }
     fn select(&mut self, target: Target) {
-        if target.area != Area::Projects || !self.db.exists(target) || !self.flush() {
+        if target.area != Area::Projects || !self.db.exists(target) {
+            return;
+        }
+        if self.db.selected != target.id && !self.finish_for_navigation() {
             return;
         }
         if self.draft.as_ref().is_some_and(|d| d.target != target) {

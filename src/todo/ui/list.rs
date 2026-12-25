@@ -403,6 +403,7 @@ impl TodoWorkspace {
                         {
                             updates.start(ctx);
                         }
+                        let _ = updates.restart_button(ui);
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(

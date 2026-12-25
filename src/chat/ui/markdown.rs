@@ -4,9 +4,9 @@ use crate::theme::{heading, BG, LINE, MUTED, TEXT};
 use eframe::egui::{
     self, Align, Color32, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, Vec2,
 };
-use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-// Render wide GFM tables and code blocks ourselves. Ordinary Markdown keeps
-// the existing renderer. Parser offsets avoid interpreting literal code as Markdown.
+use egui_commonmark::CommonMarkCache;
+// Render wide GFM tables and code blocks ourselves. Parser offsets avoid
+// interpreting literal code as Markdown.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::chat) enum MarkdownBlock {
     Table,
@@ -55,14 +55,10 @@ pub(in crate::chat) fn markdown_blocks(text: &str) -> Vec<(std::ops::Range<usize
     blocks
 }
 pub(super) fn render_markdown(ui: &mut egui::Ui, cache: &mut CommonMarkCache, text: &str) {
-    let width = ui.available_width().max(60.);
     let mut offset = 0;
     let ordinary = |ui: &mut egui::Ui, cache: &mut CommonMarkCache, chunk: &str| {
         if !chunk.trim().is_empty() {
-            CommonMarkViewer::new()
-                .default_width(Some(width as usize))
-                .explicit_image_uri_scheme(true)
-                .show(ui, cache, chunk);
+            super::markdown_text::render_text_blocks(ui, cache, chunk);
         }
     };
     for (i, (range, block)) in markdown_blocks(text).into_iter().enumerate() {
@@ -115,20 +111,19 @@ pub(in crate::chat) fn render_code_block(
                 });
             });
             ui.add_space(3.);
-            let avail = ui.available_width().max(1.);
-            egui::ScrollArea::horizontal()
-                .id_salt(("chat-code", index))
-                .auto_shrink([false, true])
-                .max_width(avail)
-                .show(ui, |ui| {
-                    // A trailing LF is part of the clipboard text but not an extra
-                    // empty visible row. Keep all other whitespace and line breaks.
-                    ui.add(
-                        egui::Label::new(RichText::new(&shown).monospace().size(12.5).color(TEXT))
-                            .extend()
-                            .selectable(true),
-                    );
-                });
+            // Reflow long lines at the current panel width. The clipboard still
+            // preserves the exact original code, including indentation and newlines.
+            let mut job = egui::text::LayoutJob::simple(
+                shown,
+                FontId::monospace(12.5),
+                TEXT,
+                ui.available_width().max(1.),
+            );
+            job.wrap.break_anywhere = true;
+            ui.push_id(("chat-code", index), |ui| {
+                let galley = ui.painter().layout_job(job);
+                ui.add(egui::Label::new(galley).selectable(true));
+            });
             if truncated {
                 ui.label(
                     RichText::new("代码预览已截断，点击复制获取完整代码")
@@ -212,6 +207,7 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
             },
             background: if code { BG } else { Color32::TRANSPARENT },
             line_height: Some(19.),
+            valign: Align::Center,
             ..Default::default()
         };
         job.append(&t[..end], 0., fmt.clone());
@@ -331,12 +327,7 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
         });
     }
     let avail = ui.available_width().max(64.);
-    let sum: f32 = widths.iter().sum();
-    if sum < avail {
-        for w in &mut widths {
-            *w += (avail - sum) / cols as f32;
-        }
-    }
+    fit_table_widths(&mut widths, avail);
     let w: f32 = widths.iter().sum();
     let laid: Vec<_> = rows
         .iter()
@@ -346,6 +337,7 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
             for (i, cell) in row.iter().enumerate() {
                 let mut cell = cell.clone();
                 cell.wrap.max_width = (widths[i] - 18.).max(25.);
+                cell.wrap.break_anywhere = true;
                 let galley = ui.painter().layout_job(cell);
                 height = height.max(galley.size().y + 14.);
                 galleys.push(galley);
@@ -415,9 +407,75 @@ fn render_gfm_table(ui: &mut egui::Ui, index: usize, text: &str) {
         });
 }
 
+// Distribute the spare area on wide panels and contract preferred column
+// widths on narrow ones, while keeping a readable minimum. Reserve horizontal
+// scrolling for truly wide tables with more columns than can reasonably fit.
+fn fit_table_widths(widths: &mut [f32], available: f32) {
+    const MIN_COL: f32 = 64.;
+    let min_total = MIN_COL * widths.len() as f32;
+    let preferred: f32 = widths.iter().sum();
+    if preferred < available {
+        let extra = (available - preferred) / widths.len() as f32;
+        for width in widths {
+            *width += extra;
+        }
+    } else if preferred > min_total {
+        let scale = ((available - min_total) / (preferred - min_total)).clamp(0., 1.);
+        for width in widths {
+            *width = MIN_COL + (*width - MIN_COL) * scale;
+        }
+    }
+}
+
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+    #[test]
+    fn table_columns_fit_available_width_until_minimum_requires_scrolling() {
+        for available in [150., 360., 1200.] {
+            let mut widths = vec![64., 200., 224.];
+            fit_table_widths(&mut widths, available);
+            assert!(widths.iter().all(|w| *w >= 64.));
+            assert!((widths.iter().sum::<f32>() - available.max(192.)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn long_code_lines_wrap_to_native_available_width_without_changing_copy_source() {
+        let ctx = egui::Context::default();
+        crate::theme::configure(&ctx);
+        let code = format!("  {}\n", "abcdefgh0123456789".repeat(30));
+        for width in [300., 1100.] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 1400.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| {
+                            render_code_block(ui, 0, "json", &code);
+                        })
+                        .inner
+                },
+            );
+            fn find_code(shape: &egui::Shape) -> Option<&egui::epaint::TextShape> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("  abcdefgh") => Some(t),
+                    egui::Shape::Vec(v) => v.iter().find_map(find_code),
+                    _ => None,
+                }
+            }
+            let rendered = out.shapes.iter().find_map(|s| find_code(&s.shape)).unwrap();
+            assert_eq!(rendered.galley.text(), code.trim_end_matches('\n'));
+            assert!(rendered.galley.rows.len() > 1);
+            assert!(rendered.pos.x + rendered.galley.size().x <= width);
+        }
+    }
+
     #[test]
     fn huge_code_preview_caps_lines_and_unicode_columns() {
         let source = format!("{}\n{}", "测🙂".repeat(5_000), "x\n".repeat(1_000));

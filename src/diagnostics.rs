@@ -1,4 +1,5 @@
 //! Bounded, local diagnostic log. No telemetry, prompts or successful tool payloads.
+mod native;
 use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
 use std::{
@@ -116,16 +117,19 @@ pub(crate) fn record_error(dir: &Path, category: &str, detail: &str, secrets: &[
 }
 pub(crate) fn read_log(dir: &Path) -> String {
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    match read_tail(&dir.join(LOG_FILE), MAX_LOG_BYTES) {
+    let mut result = match read_tail(&dir.join(LOG_FILE), MAX_LOG_BYTES) {
         Ok(b) => redact(&String::from_utf8_lossy(&b), &[]),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => format!("读取错误日志失败：{e}"),
-    }
+    };
+    result.push_str(&native::summary(dir));
+    result
 }
 /// Panic payloads can contain private tool data, so the process-wide hook records
 /// only the caller location and backtrace. The isolated worker may additionally
 /// report a redacted diagnostic. Do not lock recursively if logger itself panics.
 pub(crate) fn install_panic_hook(dir: std::path::PathBuf) {
+    native::install(dir.clone());
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info

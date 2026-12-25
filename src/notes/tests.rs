@@ -306,9 +306,10 @@ fn ui_click_new_type_title_and_switch_tab() {
     frame(&mut ws, vec![egui::Event::Text("中文标题".into())]);
     let renamed = format!("{automatic}中文标题");
     assert_eq!(
-        ws.db.notes[0].title, renamed,
+        ws.rename_text, renamed,
         "inline rename preserves prior title and appends"
     );
+    assert_eq!(ws.db.notes[0].title, automatic, "draft has not committed");
     let out = frame(&mut ws, vec![]);
     let body = locate(&out, "在这里输入笔记…");
     click(&mut ws, body);
@@ -750,4 +751,139 @@ fn note_pages_render_at_window_minimum_and_regular_size() {
         |ctx| ws.show(ctx),
     );
     assert!(!out.shapes.is_empty());
+}
+
+#[test]
+fn invalid_note_rename_does_not_block_navigation_and_preserves_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.json");
+    let mut ws = NoteWorkspace::load(path.clone());
+    ws.new_note();
+    let first = ws.db.active.unwrap();
+    let original = ws.db.notes[0].title.clone();
+    ws.new_note();
+    let second = ws.db.active.unwrap();
+    let ctx = Context::default();
+
+    ws.begin_rename(first);
+    ws.rename_text.clear();
+    ws.db.notes[0].body = "保存正文".into();
+    let now = Instant::now();
+    ws.edit_changed(first, now);
+    // The body still autosaves while an invalid rename is being edited.
+    ws.auto_save(&ctx, now + NOTE_AUTOSAVE_INTERVAL);
+    let disk = NoteDb::load(&path).unwrap();
+    assert_eq!(disk.notes[0].title, original);
+    assert_eq!(disk.notes[0].body, "保存正文");
+    assert_eq!(ws.rename_tab, Some(first));
+
+    ws.db.notes[0].body.push_str("和最新输入");
+    ws.edit_changed(first, Instant::now());
+    ws.navigate(Some(second));
+    assert_eq!(ws.db.active, Some(second));
+    assert_eq!(ws.rename_tab, None);
+    let disk = NoteDb::load(&path).unwrap();
+    assert_eq!(disk.notes[0].title, original);
+    assert_eq!(disk.notes[0].body, "保存正文和最新输入");
+
+    for invalid in ["  ".to_owned(), "多行\n名称".to_owned(), "长".repeat(201)] {
+        ws.begin_rename(first);
+        ws.rename_text = invalid;
+        assert!(ws.can_leave(), "module switch must not be blocked");
+        assert_eq!(ws.rename_tab, None);
+        assert_eq!(ws.db.notes[0].title, original);
+        assert!(ws.error.is_none());
+    }
+    ws.begin_rename(first);
+    ws.rename_text = "有效名称".into();
+    assert!(ws.can_leave());
+    assert_eq!(NoteDb::load(&path).unwrap().notes[0].title, "有效名称");
+    ws.begin_rename(first);
+    ws.rename_text = "不要保存".into();
+    ws.cancel_rename();
+    assert_eq!(ws.db.notes[0].title, "有效名称");
+}
+
+#[test]
+fn invalid_rename_ui_enter_escape_and_switch_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.json");
+    let mut ws = NoteWorkspace::load(path.clone());
+    ws.new_note();
+    let id = ws.db.active.unwrap();
+    let original = ws.db.notes[0].title.clone();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let frame = |ws: &mut NoteWorkspace, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1200., 760.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| ws.show(ctx),
+        )
+    };
+    let key = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    ws.begin_rename(id);
+    frame(&mut ws, vec![]);
+    frame(&mut ws, vec![]);
+    // Use the live editor cursor state to replace the entire draft with nothing.
+    let editor = ctx.memory(|m| m.focused()).expect("rename editor focus");
+    let mut state = TextEdit::load_state(&ctx, editor).unwrap();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(original.chars().count()),
+        )));
+    state.store(&ctx, editor);
+    frame(&mut ws, vec![key(egui::Key::Backspace)]);
+    assert!(ws.rename_text.is_empty());
+    let out = frame(&mut ws, vec![]);
+    label_pos(&out, model::NOTE_TITLE_ERROR);
+    frame(&mut ws, vec![key(egui::Key::Enter)]);
+    assert_eq!(ws.rename_tab, Some(id), "let user correct invalid name");
+    assert_eq!(ws.db.notes[0].title, original);
+    frame(&mut ws, vec![key(egui::Key::Escape)]);
+    assert_eq!(ws.rename_tab, None);
+    assert_eq!(ws.db.notes[0].title, original);
+
+    // Enter a new invalid draft then click the real all-notes tab.
+    ws.begin_rename(id);
+    ws.rename_text = " ".into();
+    frame(&mut ws, vec![]);
+    let out = frame(&mut ws, vec![]);
+    let all = label_pos(&out, "全部笔记");
+    for pressed in [true, false] {
+        frame(
+            &mut ws,
+            vec![
+                egui::Event::PointerMoved(all),
+                egui::Event::PointerButton {
+                    pos: all,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(ws.db.active, None);
+    assert_eq!(ws.rename_tab, None);
+    let out = frame(&mut ws, vec![]);
+    assert!(!out
+        .shapes
+        .iter()
+        .any(|s| find_label(&s.shape, model::NOTE_TITLE_ERROR).is_some()));
+    assert_eq!(NoteDb::load(&path).unwrap().notes[0].title, original);
 }

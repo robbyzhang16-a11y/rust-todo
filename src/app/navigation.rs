@@ -167,13 +167,16 @@ impl TodoApp {
                         } else {
                             "检查更新"
                         };
-                        if ui
-                            .add_enabled(self.updates.can_check(), quiet_button(label))
-                            .on_hover_text(&self.updates.status)
-                            .clicked()
-                        {
-                            self.updates.start(ctx);
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(self.updates.can_check(), quiet_button(label))
+                                .on_hover_text(&self.updates.status)
+                                .clicked()
+                            {
+                                self.updates.start(ctx);
+                            }
+                            let _ = self.updates.restart_button(ui);
+                        });
                     }
                 });
             });

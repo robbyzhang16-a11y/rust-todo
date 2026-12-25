@@ -43,6 +43,10 @@ impl Default for NoteDb {
         }
     }
 }
+pub(super) const NOTE_TITLE_ERROR: &str = "请输入有效笔记名称（1–200 个字符，不含换行）。";
+pub(super) fn valid_note_title(title: &str) -> bool {
+    !title.trim().is_empty() && title.chars().count() <= 200 && !title.contains(['\0', '\r', '\n'])
+}
 pub(super) fn note_matches(note: &Note, query_lower: &str) -> bool {
     query_lower.is_empty()
         || note.name().to_lowercase().contains(query_lower)

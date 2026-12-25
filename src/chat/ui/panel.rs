@@ -238,6 +238,73 @@ mod toolbar_tests {
     }
 
     #[test]
+    fn transcript_and_composer_follow_the_full_available_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = ChatPanel::load(dir.path().to_path_buf());
+        panel.log.lines.push(crate::chat::history::ChatLine {
+            role: "assistant".into(),
+            text: "full-width reply probe".into(),
+            references: vec![],
+            trace: None,
+        });
+        for scale in [1., 1.5] {
+            for width in [360., 1000., 1600.] {
+                let ctx = Context::default();
+                crate::theme::configure(&ctx);
+                let frame = |panel: &mut ChatPanel| {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(width, 860.),
+                        )),
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| {
+                                panel.show_content(ui, ctx);
+                            })
+                            .inner
+                    })
+                };
+                frame(&mut panel);
+                let out = frame(&mut panel);
+                let reply = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| text_position(&s.shape, "full-width reply probe"))
+                    .unwrap();
+                assert!(reply.x < 120., "assistant anchored to left edge: {reply:?}");
+                fn find_composer(shape: &egui::Shape) -> Option<Rect> {
+                    match shape {
+                        egui::Shape::Rect(r)
+                            if r.stroke.color == Color32::from_rgb(215, 218, 222) =>
+                        {
+                            Some(r.rect)
+                        }
+                        egui::Shape::Vec(v) => v.iter().find_map(find_composer),
+                        _ => None,
+                    }
+                }
+                let composer = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| find_composer(&s.shape))
+                    .unwrap();
+                assert!(
+                    composer.left() < 20. && composer.right() > width - 25.,
+                    "composer must fill pane: {composer:?}, {width}"
+                );
+                assert!(composer.right() <= width + 1.);
+            }
+        }
+    }
+
+    #[test]
     fn diagnostics_toolbar_click_copies_only_redacted_log() {
         let dir = tempfile::tempdir().unwrap();
         let mut panel = ChatPanel::load(dir.path().to_path_buf());

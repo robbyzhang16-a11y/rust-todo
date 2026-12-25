@@ -1,10 +1,13 @@
 //! Wrapped Note tab bar, inline naming and tab navigation.
-use super::super::NoteWorkspace;
-use crate::theme::{action_button, heading, BG, BLUE, HOVER, MUTED, SELECT_ROW, TEXT};
-use eframe::egui::{
-    self, Align, Align2, Context, FontId, Frame, Layout, Rect, Sense, Stroke, TextEdit, Vec2,
+use super::super::{
+    model::{valid_note_title, NOTE_TITLE_ERROR},
+    NoteWorkspace,
 };
-use std::time::Instant;
+use crate::theme::{action_button, heading, BG, BLUE, HOVER, MUTED, RED, SELECT_ROW, TEXT};
+use eframe::egui::{
+    self, Align, Align2, Context, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit,
+    Vec2,
+};
 
 impl NoteWorkspace {
     pub(super) fn tabs(&mut self, ctx: &Context) {
@@ -12,8 +15,8 @@ impl NoteWorkspace {
         let mut close = None;
         let mut create = false;
         let mut rename = None;
-        let mut rename_changed = None;
         let mut rename_done = false;
+        let mut rename_cancelled = false;
         egui::TopBottomPanel::top("note-tabs")
             .frame(
                 Frame::new()
@@ -54,7 +57,7 @@ impl NoteWorkspace {
                                 }
                                 let tab_width = 168_f32.min(tabs_width);
                                 for id in self.db.tabs.iter().copied() {
-                                    if let Some(n) = self.db.notes.iter_mut().find(|n| n.id == id) {
+                                    if let Some(n) = self.db.notes.iter().find(|n| n.id == id) {
                                         let active = self.db.active == Some(id);
                                         // Each ID scope is a child Ui. Wrap it explicitly before
                                         // constructing the scope, so it starts at the full row's
@@ -64,9 +67,14 @@ impl NoteWorkspace {
                                         }
                                         ui.push_id(id, |ui| {
                                             if self.rename_tab == Some(id) {
+                                                // Capture the keys before TextEdit handles them.
+                                                let enter =
+                                                    ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                                let escape =
+                                                    ui.input(|i| i.key_pressed(egui::Key::Escape));
                                                 let response = ui.add_sized(
                                                     [tab_width, 32.],
-                                                    TextEdit::singleline(&mut n.title)
+                                                    TextEdit::singleline(&mut self.rename_text)
                                                         .id_salt(("rename", id))
                                                         .hint_text("笔记名称"),
                                                 );
@@ -77,7 +85,7 @@ impl NoteWorkspace {
                                                         TextEdit::load_state(ui.ctx(), response.id)
                                                     {
                                                         let end = egui::text::CCursor::new(
-                                                            n.title.chars().count(),
+                                                            self.rename_text.chars().count(),
                                                         );
                                                         state.cursor.set_char_range(Some(
                                                             egui::text::CCursorRange::two(end, end),
@@ -85,12 +93,16 @@ impl NoteWorkspace {
                                                         state.store(ui.ctx(), response.id);
                                                     }
                                                 }
-                                                if response.changed() {
-                                                    rename_changed = Some(id);
-                                                }
-                                                if response.lost_focus()
-                                                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                // Keep the original persisted title unchanged until
+                                                // the rename succeeds. Invalid text is local to this
+                                                // editor; Escape or clicking elsewhere abandons it.
+                                                if escape {
+                                                    rename_cancelled = true;
+                                                } else if enter
+                                                    && !valid_note_title(&self.rename_text)
                                                 {
+                                                    response.request_focus();
+                                                } else if response.lost_focus() || enter {
                                                     rename_done = true;
                                                 }
                                             } else {
@@ -135,21 +147,22 @@ impl NoteWorkspace {
                             .clicked();
                     }
                 });
+                if self.rename_tab.is_some()
+                    && !valid_note_title(&self.rename_text)
+                    && !rename_cancelled
+                    && !rename_done
+                {
+                    ui.label(RichText::new(NOTE_TITLE_ERROR).size(12.).color(RED));
+                }
             });
-        if let Some(id) = rename_changed {
-            self.edit_changed(id, Instant::now());
-        }
-        if rename_done {
-            self.rename_tab = None;
+        if rename_cancelled {
+            self.cancel_rename();
+        } else if rename_done {
             self.flush();
         }
         if let Some(id) = rename {
-            self.navigate(Some(id));
-            if self.db.active == Some(id) {
-                self.rename_tab = Some(id);
-                self.rename_focus = true;
-                ctx.request_repaint();
-            }
+            self.begin_rename(id);
+            ctx.request_repaint();
         }
         if create {
             self.new_note();

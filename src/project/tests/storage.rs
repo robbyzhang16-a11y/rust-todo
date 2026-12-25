@@ -193,3 +193,66 @@ fn older_project_files_preserve_local_and_global_data_but_do_not_auto_link() {
     assert_eq!(super::key(&loaded, child, "public").value, "live");
     assert_eq!(super::key(&loaded, child, "local").value, "keep");
 }
+
+#[test]
+fn invalid_property_never_traps_tree_or_module_navigation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = ProjectPanel::load(dir.path().to_path_buf());
+    let parent = p
+        .agent_write(
+            None,
+            None,
+            Some("父".into()),
+            Some(props(&[("old", "saved")])),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let child = p
+        .agent_write(None, Some(parent), Some("子".into()), None)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let parent = Target::project(parent);
+    let child = Target::project(child);
+    assert!(!p.show_inherited);
+    assert!(p.db.effective(child, false).is_empty());
+    assert_eq!(p.db.effective(child, true)[0].value, "saved");
+
+    p.select(parent);
+    p.prop_action(parent, PropAction::Edit("old".into(), "saved".into()));
+    p.draft.as_mut().unwrap().key = "".into();
+    p.draft.as_mut().unwrap().value = "invalid edit".into();
+    assert!(!p.flush());
+    // AI calls are not explicit UI navigation and may not silently discard a draft.
+    assert!(p
+        .agent_write(
+            Some(parent.id),
+            None,
+            None,
+            Some(props(&[("new", "value")]))
+        )
+        .is_err());
+    assert!(p.draft.is_some());
+    p.select(child);
+    assert_eq!(p.db.selected, child.id);
+    assert!(p.draft.is_none());
+    assert_eq!(p.db.props(parent).unwrap()["old"], "saved");
+    p.prop_action(child, PropAction::Add);
+    p.draft.as_mut().unwrap().value = "no key".into();
+    assert!(!p.flush());
+    assert!(p.can_leave());
+    assert!(p.draft.is_none());
+    assert!(p.db.props(child).unwrap().is_empty());
+
+    // Valid edits still save on navigation.
+    p.prop_action(child, PropAction::Add);
+    p.draft.as_mut().unwrap().key = "own".into();
+    p.draft.as_mut().unwrap().value = "keep".into();
+    p.select(parent);
+    assert_eq!(
+        ProjectDb::load(&p.path).unwrap().props(child).unwrap()["own"],
+        "keep"
+    );
+    assert!(!ProjectPanel::load(dir.path().to_path_buf()).show_inherited);
+}

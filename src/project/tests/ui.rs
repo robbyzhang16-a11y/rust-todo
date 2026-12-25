@@ -441,3 +441,83 @@ fn keyboard_copy_paste_tree_only_and_menu_paste() {
         None
     );
 }
+
+#[test]
+fn inheritance_toggle_defaults_hidden_but_still_renders_on_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    let root = panel
+        .agent_write(
+            None,
+            None,
+            Some("父项目".into()),
+            Some(props(&[("parent-key", "parent-value")])),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let child = panel
+        .agent_write(
+            None,
+            Some(root),
+            Some("子节点".into()),
+            Some(props(&[("child-key", "child-value")])),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    panel.select(Target::project(child));
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let frame = |panel: &mut ProjectPanel, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900., 650.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.show(ui);
+                });
+            },
+        )
+    };
+    frame(&mut panel, vec![]);
+    let out = frame(&mut panel, vec![]);
+    assert!(out
+        .shapes
+        .iter()
+        .any(|s| find(&s.shape, "child-key").is_some()));
+    assert!(!out
+        .shapes
+        .iter()
+        .any(|s| find(&s.shape, "parent-key").is_some()));
+    let pos = label(&out, "显示继承属性");
+    for pressed in [true, false] {
+        frame(
+            &mut panel,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(panel.show_inherited);
+    let out = frame(&mut panel, vec![]);
+    assert!(out
+        .shapes
+        .iter()
+        .any(|s| find(&s.shape, "parent-key").is_some()));
+    // Model/AI resolution is independent of visual toggle.
+    assert!(panel.agent_read(child).unwrap()["properties"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["key"] == "parent-key"));
+}

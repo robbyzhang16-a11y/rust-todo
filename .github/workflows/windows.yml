@@ -43,6 +43,13 @@ jobs:
           name: RustTodo-Windows-UI-Review
           path: ${{ runner.temp }}/todo-ui-review/*
           retention-days: 7
+      - name: Archive matching Windows debugging symbols
+        shell: pwsh
+        run: |
+          $symbols = @(Get-ChildItem target/x86_64-pc-windows-msvc/release -Filter '*todo*.pdb' -File)
+          if ($symbols.Count -ne 1) { throw "Expected matching application PDB" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -LiteralPath $symbols[0].FullName -DestinationPath dist/RustTodo-Symbols-x64.zip -Force
       - name: Create per-user installer
         shell: pwsh
         run: |
@@ -54,7 +61,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/rust-todo.exe).Path
           $output = (Resolve-Path dist).Path
-          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.6.2" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
+          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.6.3" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path dist/RustTodo-Setup-x64.exe)) { throw "Installer missing" }
       - name: Verify upgrade, icon, shortcut cleanup and uninstall
@@ -63,7 +70,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force prior | Out-Null
-          gh release download v1.6.1 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
+          gh release download v1.6.2 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $p = Start-Process -FilePath (Resolve-Path prior/RustTodo-Setup-x64.exe) -ArgumentList '/S' -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Previous installer failed" }
@@ -99,7 +106,7 @@ jobs:
           $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
           $bytes = (Get-Item $installer).Length
           $parent = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 3"' -PassThru
-          $args = '--apply-update {0} "{1}" "{2}" 1.6.2 {3} {4}' -f $parent.Id, (Join-Path $dir 'rust-todo.exe'), $installer, $bytes, $hash
+          $args = '--apply-update {0} "{1}" "{2}" 1.6.3 {3} {4}' -f $parent.Id, (Join-Path $dir 'rust-todo.exe'), $installer, $bytes, $hash
           $p = Start-Process -FilePath $helper -ArgumentList $args -PassThru
           if (!$p.WaitForExit(180000)) { throw "In-app update timed out" }
           if ($p.ExitCode -ne 0) { throw "In-app updater failed: $($p.ExitCode)" }
@@ -112,6 +119,16 @@ jobs:
           if ((Get-FileHash $chatFile).Hash -ne $chatBefore) { throw "Upgrade changed local AI chat" }
           if ((Get-FileHash $generalFile).Hash -ne $generalBefore) { throw "Upgrade changed general settings" }
           if ((Get-FileHash $projectFile).Hash -ne $projectBefore) { throw "Upgrade changed Project data" }
+          # Exercise the actual restart helper; it must wait for the old PID
+          # before launching a new copy and never modify persisted app data.
+          $restartParent = Start-Process -FilePath powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 3"' -PassThru
+          $restartHelper = Start-Process -FilePath "$dir\rust-todo.exe" -ArgumentList "--restart-parent $($restartParent.Id)" -PassThru
+          if (!$restartHelper.WaitForExit(30000)) { throw "Restart helper timed out" }
+          if ($restartHelper.ExitCode -ne 0) { throw "Restart helper failed: $($restartHelper.ExitCode)" }
+          if (!$restartParent.HasExited) { throw "Restart did not wait for old process" }
+          Start-Sleep -Seconds 2
+          Get-Process -Name rust-todo -ErrorAction SilentlyContinue | Stop-Process -Force
+          if ((Get-FileHash $dataFile).Hash -ne $before -or (Get-FileHash $notesFile).Hash -ne $notesBefore -or (Get-FileHash $chatFile).Hash -ne $chatBefore -or (Get-FileHash $projectFile).Hash -ne $projectBefore) { throw "Restart changed local data" }
           $links = @(Get-ChildItem -LiteralPath $menu -Filter '*.lnk')
           if ($links.Count -ne 1 -or $links[0].Name -ne 'Rust Todo.lnk') { throw "Legacy shortcut not removed: $($links.Name -join ', ')" }
           Add-Type @'
@@ -137,15 +154,15 @@ jobs:
         with:
           name: RustTodo-Windows-x64
           path: dist/*
-      - name: Publish v1.6.2 release
+      - name: Publish v1.6.3 release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v1.6.2 --repo "$env:GITHUB_REPOSITORY" 2>$null
+          gh release view v1.6.3 --repo "$env:GITHUB_REPOSITORY" 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "v1.6.2 already exists; preserving published installer"
+            Write-Host "v1.6.3 already exists; preserving published installer"
             exit 0
           }
-          gh release create v1.6.2 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.6.2' --notes 'Chat stability: in-flight user steering, Codex-inspired layout, local copyable redacted diagnostics, crash isolation and interrupted conversation recovery. Verified upgrade from v1.6.1.'
+          gh release create v1.6.3 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt dist/RustTodo-Symbols-x64.zip --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.6.3' --notes 'Editor navigation recovery, full-width Chat and Markdown layout refinements, opt-in inheritance display, restart command and native crash diagnostics. Matching Windows debugging symbols included. Verified upgrade from v1.6.2.'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

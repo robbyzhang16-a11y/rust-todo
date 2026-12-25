@@ -211,7 +211,7 @@ impl ProjectPanel {
         title: Option<String>,
         properties: Option<BTreeMap<String, String>>,
     ) -> Result<Value, String> {
-        if self.load_failed || !self.can_leave() {
+        if self.load_failed || self.dialog.is_some() || !self.flush() {
             return Err("请先完成项目编辑。".into());
         }
         let mut next = self.db.clone();

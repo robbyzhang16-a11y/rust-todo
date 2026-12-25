@@ -7,7 +7,7 @@ mod release;
 mod tests;
 
 pub use install::handle_command_line;
-use install::{is_installed, launch_helper, read_result};
+use install::{is_installed, launch_helper, launch_restart, read_result};
 use release::download_latest;
 pub use release::{Event, Ready};
 use std::{
@@ -20,6 +20,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct UpdateUi {
     receiver: Option<Receiver<Event>>,
     pending: Option<Ready>,
+    restart_requested: bool,
+    restart_error: Option<String>,
     pub status: String,
     pub busy: bool,
     pub error: bool,
@@ -30,6 +32,8 @@ impl Default for UpdateUi {
         Self {
             receiver: None,
             pending: None,
+            restart_requested: false,
+            restart_error: None,
             status: "检查更新".into(),
             busy: false,
             error: false,
@@ -118,6 +122,59 @@ impl UpdateUi {
     }
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
+    }
+    /// The footer and navigation rail use the same restart action. Processing
+    /// it after rendering lets the application flush all editors first.
+    pub fn restart_button(&mut self, ui: &mut eframe::egui::Ui) -> eframe::egui::Response {
+        let label = if self.restart_error.is_some() {
+            "重启失败 · 重试"
+        } else {
+            "重启"
+        };
+        let response = ui
+            .add_enabled(!self.installing, crate::theme::quiet_button(label))
+            .on_hover_text(
+                self.restart_error
+                    .as_deref()
+                    .unwrap_or("保存本地数据和草稿后重启应用"),
+            );
+        if response.clicked() {
+            self.restart_requested = true;
+            self.restart_error = None;
+        }
+        response
+    }
+    pub fn take_restart_request(&mut self) -> bool {
+        std::mem::take(&mut self.restart_requested)
+    }
+    pub fn restart_now(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        prepared: Result<(), String>,
+    ) -> bool {
+        self.restart_now_with(ctx, prepared, launch_restart)
+    }
+    fn restart_now_with(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        prepared: Result<(), String>,
+        launch: impl FnOnce() -> Result<(), String>,
+    ) -> bool {
+        if self.installing {
+            return true;
+        }
+        match prepared.and_then(|_| launch()) {
+            Ok(()) => {
+                self.installing = true;
+                self.restart_error = None;
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                true
+            }
+            Err(error) => {
+                self.restart_error = Some(error);
+                false
+            }
+        }
     }
     /// A verified package already exists. Preparation is synchronous and never
     /// defers on editor focus or active sessions. A real persistence error is

@@ -104,6 +104,92 @@ fn verified_download_restarts_immediately_after_persistence() {
         .iter()
         .any(|c| matches!(c, eframe::egui::ViewportCommand::Close)));
 }
+#[test]
+fn manual_restart_button_works_during_update_check_and_closes_once() {
+    use eframe::egui::{self, Event, PointerButton, Pos2, RawInput, ViewportCommand, ViewportId};
+    let ctx = egui::Context::default();
+    let mut updates = UpdateUi {
+        busy: true,
+        ..Default::default()
+    };
+    let mut center = Pos2::ZERO;
+    let mut frame = |events| {
+        ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    center = updates.restart_button(ui).rect.center();
+                });
+            },
+        )
+    };
+    let _ = frame(vec![]);
+    let _ = frame(vec![]);
+    // The first two frames establish widget layout before applying input.
+    drop(frame);
+    let pointer = center;
+    let event = |pressed| Event::PointerButton {
+        pos: pointer,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    for events in [
+        vec![Event::PointerMoved(pointer), event(true)],
+        vec![event(false)],
+    ] {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = updates.restart_button(ui);
+                });
+            },
+        );
+    }
+    assert!(updates.take_restart_request());
+    assert!(!updates.take_restart_request());
+    let mut launched = 0;
+    let output = ctx.run(RawInput::default(), |ctx| {
+        assert!(updates.restart_now_with(ctx, Ok(()), || {
+            launched += 1;
+            Ok(())
+        }));
+        assert!(updates.restart_now_with(ctx, Ok(()), || panic!("already restarting")));
+    });
+    assert_eq!(launched, 1);
+    assert!(updates.installing);
+    assert!(output.viewport_output[&ViewportId::ROOT]
+        .commands
+        .iter()
+        .any(|c| matches!(c, ViewportCommand::Close)));
+}
+#[test]
+fn manual_restart_keeps_app_open_if_persist_or_launch_fails() {
+    let ctx = eframe::egui::Context::default();
+    let mut updates = UpdateUi::default();
+    let output = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+        assert!(
+            !updates.restart_now_with(ctx, Err("草稿保存失败".into()), || {
+                panic!("must not launch while data is unsaved")
+            })
+        );
+        assert!(!updates.installing);
+        assert_eq!(updates.restart_error.as_deref(), Some("草稿保存失败"));
+        assert!(!updates.restart_now_with(ctx, Ok(()), || { Err("启动失败".into()) }));
+        assert_eq!(updates.restart_error.as_deref(), Some("启动失败"));
+    });
+    assert!(!output.viewport_output[&eframe::egui::ViewportId::ROOT]
+        .commands
+        .iter()
+        .any(|c| matches!(c, eframe::egui::ViewportCommand::Close)));
+}
 #[cfg(windows)]
 #[test]
 fn live_public_release_download() {

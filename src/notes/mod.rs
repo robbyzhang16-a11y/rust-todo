@@ -8,7 +8,7 @@ mod ui;
 use chrono::{Local, Utc};
 use eframe::egui::Context;
 pub use model::NoteExcerpt;
-use model::{note_matches, NoteDb};
+use model::{note_matches, valid_note_title, NoteDb};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -27,6 +27,7 @@ pub struct NoteWorkspace {
     confirm_delete: Option<u64>,
     focus_body: bool,
     rename_tab: Option<u64>,
+    rename_text: String,
     rename_focus: bool,
     search: String,
     bash_command: Option<String>,
@@ -46,6 +47,7 @@ impl NoteWorkspace {
                 confirm_delete: None,
                 focus_body: false,
                 rename_tab: None,
+                rename_text: String::new(),
                 rename_focus: false,
                 search: String::new(),
                 bash_command: None,
@@ -62,6 +64,7 @@ impl NoteWorkspace {
                 confirm_delete: None,
                 focus_body: false,
                 rename_tab: None,
+                rename_text: String::new(),
                 rename_focus: false,
                 search: String::new(),
                 bash_command: None,
@@ -82,6 +85,7 @@ impl NoteWorkspace {
             confirm_delete: None,
             focus_body: false,
             rename_tab: None,
+            rename_text: String::new(),
             rename_focus: false,
             search: String::new(),
             bash_command: None,
@@ -104,7 +108,42 @@ impl NoteWorkspace {
         self.error = None;
     }
     pub fn flush(&mut self) -> bool {
+        // Explicit save, navigation, module switch, exit and upgrade commit a
+        // valid rename; an unfinished invalid name never blocks these actions.
+        self.finish_rename();
         self.flush_at(Instant::now())
+    }
+    fn begin_rename(&mut self, id: u64) {
+        if self.load_failed || self.confirm_delete.is_some() {
+            return;
+        }
+        self.navigate(Some(id));
+        if self.db.active == Some(id) {
+            if let Some(note) = self.db.notes.iter().find(|n| n.id == id) {
+                self.focus_body = false;
+                self.rename_tab = Some(id);
+                self.rename_text = note.title.clone();
+                self.rename_focus = true;
+            }
+        }
+    }
+    fn cancel_rename(&mut self) {
+        self.rename_tab = None;
+        self.rename_text.clear();
+        self.rename_focus = false;
+    }
+    fn finish_rename(&mut self) {
+        if let Some(id) = self.rename_tab {
+            if valid_note_title(&self.rename_text) {
+                if let Some(note) = self.db.notes.iter_mut().find(|n| n.id == id) {
+                    if note.title != self.rename_text {
+                        note.title = std::mem::take(&mut self.rename_text);
+                        self.edit_changed(id, Instant::now());
+                    }
+                }
+            }
+        }
+        self.cancel_rename();
     }
     fn flush_at(&mut self, now: Instant) -> bool {
         if !self.dirty {
@@ -166,7 +205,7 @@ impl NoteWorkspace {
         }
         self.db.active = id;
         self.focus_body = false;
-        self.rename_tab = None;
+        self.cancel_rename();
         self.mark_dirty(Instant::now());
         self.flush();
     }
@@ -180,7 +219,7 @@ impl NoteWorkspace {
             return;
         }
         self.focus_body = true;
-        self.rename_tab = None;
+        self.cancel_rename();
         self.mark_dirty(Instant::now());
         self.flush();
     }
@@ -202,7 +241,7 @@ impl NoteWorkspace {
         }
         Self::remove_tab(&mut self.db, id);
         self.focus_body = false;
-        self.rename_tab = None;
+        self.cancel_rename();
         self.mark_dirty(Instant::now());
         self.flush();
     }
@@ -219,7 +258,7 @@ impl NoteWorkspace {
                 self.confirm_delete = None;
                 self.error = None;
                 if self.rename_tab == Some(id) {
-                    self.rename_tab = None;
+                    self.cancel_rename();
                 }
                 if self.menu_excerpt.as_ref().is_some_and(|e| e.id == id) {
                     self.menu_excerpt = None;
@@ -239,7 +278,7 @@ impl NoteWorkspace {
     }
 
     pub fn agent_list(&mut self, query: &str) -> Result<serde_json::Value, String> {
-        if self.load_failed || !self.flush() {
+        if self.load_failed || !self.flush_at(Instant::now()) {
             return Err("笔记尚未成功保存或不能读取".into());
         }
         let q = query.trim().to_lowercase();
@@ -255,7 +294,7 @@ impl NoteWorkspace {
         Ok(serde_json::json!({"total":total,"notes":items}))
     }
     pub fn agent_read(&mut self, id: u64) -> Result<serde_json::Value, String> {
-        if self.load_failed || !self.flush() {
+        if self.load_failed || !self.flush_at(Instant::now()) {
             return Err("笔记尚未成功保存或不能读取".into());
         }
         let n = self

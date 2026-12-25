@@ -74,6 +74,26 @@ pub(super) fn launch_helper(_: &Ready) -> Result<(), String> {
     Err("自动更新仅支持 Windows".into())
 }
 
+/// A second invocation of the *same* program takes the helper path, before
+/// instance locking or loading application data. With no replace/install
+/// step, there is no need to copy the executable or use a shell.
+#[cfg(windows)]
+pub(super) fn launch_restart() -> Result<(), String> {
+    use std::{os::windows::process::CommandExt, process::Command};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Command::new(exe)
+        .creation_flags(0x08000000)
+        .arg("--restart-parent")
+        .arg(std::process::id().to_string())
+        .spawn()
+        .map_err(|e| format!("无法启动重启程序：{e}"))?;
+    Ok(())
+}
+#[cfg(not(windows))]
+pub(super) fn launch_restart() -> Result<(), String> {
+    Err("重启功能仅支持 Windows".into())
+}
+
 #[cfg(windows)]
 fn wait_for_parent(pid: u32) -> Result<(), String> {
     use windows_sys::Win32::{
@@ -81,7 +101,7 @@ fn wait_for_parent(pid: u32) -> Result<(), String> {
         System::Threading::{OpenProcess, WaitForSingleObject},
     };
     if pid == 0 || pid == std::process::id() {
-        return Err("更新进程 ID 无效".into());
+        return Err("父进程 ID 无效".into());
     }
     unsafe {
         let handle = OpenProcess(0x00100000, 0, pid); // SYNCHRONIZE only, no permission to modify the old process.
@@ -94,7 +114,7 @@ fn wait_for_parent(pid: u32) -> Result<(), String> {
         let result = WaitForSingleObject(handle, 120_000);
         CloseHandle(handle);
         if result != 0 {
-            return Err("应用未正常退出，已取消更新".into());
+            return Err("应用未正常退出，已取消操作".into());
         }
         Ok(())
     }
@@ -157,6 +177,36 @@ pub fn handle_command_line() -> bool {
         } else {
             1
         });
+    }
+    #[cfg(windows)]
+    if a.first().is_some_and(|s| s == "--restart-parent") {
+        use std::{os::windows::process::CommandExt, process::Command};
+        if a.len() != 2 {
+            std::process::exit(2);
+        }
+        let Some(pid) = a[1].to_str().and_then(|s| s.parse().ok()) else {
+            std::process::exit(2);
+        };
+        // Wait for the OS to signal termination, ensuring all editor handles
+        // and the singleton lock were released before opening the new GUI.
+        // This helper never accepts an executable path from the caller.
+        let result = wait_for_parent(pid).and_then(|_| {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            Command::new(exe)
+                .creation_flags(0x08000000)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("无法重新打开 Rust Todo：{e}"))
+        });
+        if let Err(error) = &result {
+            // The GUI might already have closed. Leave the reason in a local
+            // status file so it is available the next time the app is opened.
+            write_result(&UpdateResult {
+                ok: false,
+                message: format!("重启失败：{error}"),
+            });
+        }
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
     #[cfg(windows)]
     if a.first().is_some_and(|s| s == "--apply-update") {

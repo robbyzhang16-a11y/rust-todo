@@ -107,12 +107,21 @@ impl eframe::App for TodoApp {
         self.notes.auto_save(ctx, Instant::now());
         self.project.auto_save(ctx, Instant::now());
         self.updates.receive(ctx);
-        if self.updates.has_pending() {
+        let restart_requested = self.updates.take_restart_request();
+        let update_pending = self.updates.has_pending();
+        if update_pending || restart_requested {
             let prepared = self.prepare_update_restart();
             if prepared.is_ok() {
                 self.right.stop_for_update();
             }
-            if self.updates.install_pending(ctx, prepared) {
+            // If a verified update has already arrived, one restart can apply
+            // it. Otherwise do not wait for a background network check.
+            let closing = if update_pending {
+                self.updates.install_pending(ctx, prepared)
+            } else {
+                self.updates.restart_now(ctx, prepared)
+            };
+            if closing {
                 return;
             }
             self.todo.cancel_update_restart();
@@ -133,7 +142,7 @@ impl eframe::App for TodoApp {
         if ctx.input(|i| i.viewport().close_requested())
             && !(self.todo.can_switch()
                 && self.notes.flush()
-                && self.project.flush()
+                && self.project.can_leave()
                 && self.chat.request_close())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
