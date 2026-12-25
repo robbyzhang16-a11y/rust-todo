@@ -197,7 +197,8 @@ impl TodoApp {
     if !self.commit(db){return Err(self.message.clone());}
     // Make a fresh draft if the agent changed the open task to prevent later stale autosave.
     if self.draft.as_ref().is_some_and(|d|d.task.id==id){self.draft=self.db.tasks.iter().find(|t|t.id==id).cloned().map(Draft::new);}
-    Ok(serde_json::json!({"id":id,"saved":true}))
+    let saved=self.db.tasks.iter().find(|t|t.id==id).ok_or("已保存的任务不存在")?;
+    Ok(serde_json::json!({"id":id,"title":saved.title,"status":saved.status.label(),"saved":true}))
  }
  fn detail(&mut self,ctx:&Context)->Option<Rect>{
     if self.draft.is_none(){return None}
@@ -550,6 +551,7 @@ impl eframe::App for TodoApp{
    self.chat.poll();
    self.navigation(ctx);
    self.chat.show(ctx);
+   if let Some(id)=self.chat.take_open_task(){if self.db.tasks.iter().any(|t|t.id==id){self.switch_module(Module::Todo);if self.module==Module::Todo{self.open(id);}}}
    match self.module {
       Module::Todo=>{let _=self.detail(ctx);self.main_panel(ctx,now);},
       Module::Note=>self.notes.show(ctx),

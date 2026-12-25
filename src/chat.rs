@@ -3,12 +3,12 @@ use super::{action_button,heading,quiet_button,BLUE,TEXT,MUTED,BG,LINE,RED,SELEC
 use agentai::{Agent, AgentEvent, Conversation, ChatOptions};
 use agentai::genai::{Client,adapter::AdapterKind,resolver::{AuthData,Endpoint}};
 use agentai::tool::{Tool, ToolBox, ToolError, ToolResult, toolbox};
-use eframe::egui::{self,Align,Color32,Context,Frame,Layout,RichText,TextEdit,Stroke};
+use eframe::egui::{self,Align,Color32,Context,Frame,Layout,RichText,TextEdit,Stroke,Rect,Vec2,Align2,FontId,Sense};
 use futures_util::StreamExt;
 use egui_commonmark::{CommonMarkCache,CommonMarkViewer};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
-use std::{collections::VecDeque,fs,io::Write,path::{Path,PathBuf},sync::mpsc,time::Duration};
+use std::{collections::{VecDeque,HashSet},fs,io::Write,path::{Path,PathBuf},sync::mpsc,time::Duration};
 use tokio::sync::oneshot;
 
 const DEFAULT_PROMPT:&str="你是我的个人工作助手，帮助我管理任务、整理笔记、分析信息。回答清晰、简洁，使用我当前的语言。需要真实数据时使用 Todo 和 Note 工具，不要编造。";
@@ -40,7 +40,12 @@ pub struct ToolRequest {pub op:ToolOp,pub reply:oneshot::Sender<Result<Value,Str
 impl ToolRequest {
     pub fn finish(self,result:Result<Value,String>){let _=self.reply.send(result);}
 }
-enum WorkerEvent { Text(String), ToolStatus(String), Request(ToolRequest), Done(Conversation,Option<String>,Option<String>) }
+enum WorkerEvent {
+    Text(String),
+    ToolStarted{call_id:String,name:String,args:String},
+    ToolFinished{call_id:String,name:String,result:String,failed:bool},
+    Request(ToolRequest), Done(Conversation,Option<String>,Option<String>)
+}
 #[derive(Clone)]
 struct Bridge { tx:mpsc::Sender<WorkerEvent>, ctx:Context }
 impl Bridge {
@@ -140,7 +145,11 @@ fn crypt(bytes:&[u8],protect:bool)->Result<Vec<u8>,String>{
 fn crypt(_: &[u8],_:bool)->Result<Vec<u8>,String>{Err("此平台不提供 Windows DPAPI 密钥存储".into())}
 
 #[derive(Clone,Serialize,Deserialize)]
-struct ChatLine{role:String,text:String,#[serde(default)] references:Vec<super::notes::NoteExcerpt>}
+struct ChatLine{role:String,text:String,#[serde(default)] references:Vec<super::notes::NoteExcerpt>,#[serde(default,skip_serializing_if="Option::is_none")] trace:Option<ToolTrace>}
+#[derive(Clone,Serialize,Deserialize,Debug)]
+struct ToolTrace{call_id:String,name:String,subject:String,args:String,result:String,state:String,#[serde(default)] task:Option<TaskCard>}
+#[derive(Clone,Serialize,Deserialize,Debug)]
+struct TaskCard{id:u64,title:String,status:String}
 #[derive(Clone,Default,Serialize,Deserialize)]
 struct ChatLog{conversation:Conversation,lines:Vec<ChatLine>,#[serde(default)] endpoint:String,#[serde(default)] model:String}
 
@@ -153,6 +162,7 @@ pub struct ChatPanel {
     new_confirm:bool,
     md_cache:CommonMarkCache, input_ime:bool, focus_input:bool,
     references:Vec<super::notes::NoteExcerpt>,
+    expanded_tools:HashSet<usize>, open_task:Option<u64>,
 }
 impl ChatPanel {
     pub fn load(dir:PathBuf)->Self{
@@ -163,7 +173,7 @@ impl ChatPanel {
             Err(_)=>(ChatLog::default(),true)
         };
         let message=if log_error{"AI 会话读取失败，为保护原文件，本次不会覆盖。".into()}else{settings_error.clone().unwrap_or_default()};
-        Self{visible:true,dir,settings,setting_draft:None,settings_error,log,log_error,message,input:String::new(),rx:None,cancel:None,pending:VecDeque::new(),ready:vec![],status:String::new(),streaming:String::new(),stopping:false,new_confirm:false,md_cache:CommonMarkCache::default(),input_ime:false,focus_input:false,references:vec![]}
+        Self{visible:true,dir,settings,setting_draft:None,settings_error,log,log_error,message,input:String::new(),rx:None,cancel:None,pending:VecDeque::new(),ready:vec![],status:String::new(),streaming:String::new(),stopping:false,new_confirm:false,md_cache:CommonMarkCache::default(),input_ime:false,focus_input:false,references:vec![],expanded_tools:HashSet::new(),open_task:None}
     }
     pub fn add_note_context(&mut self,excerpt:super::notes::NoteExcerpt){
         self.visible=true;self.focus_input=true;
@@ -187,7 +197,7 @@ impl ChatPanel {
         let message=std::mem::take(&mut self.input);let references=std::mem::take(&mut self.references);
         let prompt=build_user_prompt(&message,&references);
         self.log.endpoint=endpoint;self.log.model=self.settings.model.trim().into();
-        self.log.lines.push(ChatLine{role:"user".into(),text:message,references});self.save_log();
+        self.log.lines.push(ChatLine{role:"user".into(),text:message,references,trace:None});self.save_log();
         let (tx,rx)=mpsc::channel();let (stop,stop_rx)=oneshot::channel();
         let bridge=Bridge{tx,ctx:ctx.clone()};let settings=self.settings.clone();let history=self.log.conversation.clone();
         self.rx=Some(rx);self.cancel=Some(stop);self.stopping=false;self.streaming.clear();self.status="正在连接模型…".into();self.message.clear();
@@ -212,42 +222,71 @@ impl ChatPanel {
             };
             match event{
                 WorkerEvent::Text(t)=>{self.streaming.push_str(&t);self.status="正在生成…".into();}
-                WorkerEvent::ToolStatus(s)=>self.record_tool_status(&s),
+                WorkerEvent::ToolStarted{call_id,name,args}=>self.record_tool_start(call_id,name,args),
+                WorkerEvent::ToolFinished{call_id,name,result,failed}=>self.record_tool_finish(call_id,name,result,failed),
                 WorkerEvent::Request(req)=>{if self.stopping{req.finish(Err("用户取消".into()));}else if req.op.is_write()&&!self.settings.full_access{self.pending.push_back(req);self.status="等待确认操作".into();self.visible=true;}else{self.ready.push(req);}}
                 WorkerEvent::Done(conversation,answer,error)=>{
                     let text=if self.streaming.is_empty(){answer.unwrap_or_default()}else{std::mem::take(&mut self.streaming)};
-                    if !text.is_empty(){self.log.lines.push(ChatLine{role:"assistant".into(),text,references:vec![]});}
+                    if !text.is_empty(){self.log.lines.push(ChatLine{role:"assistant".into(),text,references:vec![],trace:None});}
+                    for line in self.log.lines.iter_mut().rev().take_while(|l|l.role!="user"){
+                        if let Some(trace)=line.trace.as_mut(){if trace.state=="running"{trace.state="cancelled".into();line.text=format!("{} · 已中断",tool_name(&trace.name));}}
+                    }
                     self.log.conversation=conversation;self.rx=None;self.cancel=None;self.stopping=false;self.pending.clear();self.ready.clear();
                     self.status.clear();self.message=error.unwrap_or_default();self.save_log();break
                 }
             }
         }
     }
-    fn record_tool_status(&mut self,status:&str){
-        let (name,outcome)=if let Some(name)=status.strip_prefix("工具："){(name,None)}
-            else if let Some(name)=status.strip_suffix("：完成"){(name,Some("已完成"))}
-            else if let Some(name)=status.strip_suffix("：未完成"){(name,Some("未完成"))}
-            else{(status,None)};
-        let friendly=tool_name(name);
-        let running=format!("{friendly} · 执行中");
-        let text=outcome.map_or_else(||running.clone(),|v|format!("{friendly} · {v}"));
-        self.status=text.clone();
-        if outcome.is_some(){if let Some(last)=self.log.lines.iter_mut().rev().find(|line|line.role=="tool"&&line.text==running){last.text=text;return;}}
-        self.log.lines.push(ChatLine{role:"tool".into(),text,references:vec![]});
+    pub fn take_open_task(&mut self)->Option<u64>{self.open_task.take()}
+    fn record_tool_start(&mut self,call_id:String,name:String,args:String){
+        let subject=tool_subject(&args);
+        self.status=format!("{} · 执行中",tool_name(&name));
+        let trace=ToolTrace{call_id,name,subject,args:abbrev(&args,8000),result:String::new(),state:"running".into(),task:None};
+        self.log.lines.push(ChatLine{role:"tool".into(),text:self.status.clone(),references:vec![],trace:Some(trace)});
+    }
+    fn record_tool_finish(&mut self,call_id:String,name:String,result:String,failed:bool){
+        let ending=if failed{"未完成"}else{"已完成"};
+        self.status=format!("{} · {ending}",tool_name(&name));
+        let parsed:Option<Value>=serde_json::from_str(&result).ok();
+        let pos=self.log.lines.iter().rposition(|l|l.trace.as_ref().is_some_and(|t|t.call_id==call_id&&t.state=="running"));
+        let idx=if let Some(i)=pos{i}else{
+            self.log.lines.push(ChatLine{role:"tool".into(),text:self.status.clone(),references:vec![],trace:Some(ToolTrace{call_id,name:name.clone(),subject:String::new(),args:String::new(),result:String::new(),state:"running".into(),task:None})});
+            self.log.lines.len()-1
+        };
+        let line=&mut self.log.lines[idx];line.text=self.status.clone();
+        let trace=line.trace.as_mut().unwrap();
+        trace.result=abbrev(&result,10000);trace.state=if failed{"failed".into()}else{"completed".into()};
+        if let Some(value)=parsed{
+            if let Some(title)=value.get("title").and_then(Value::as_str){trace.subject=title.to_owned();}
+            if !failed&&name=="create_task"&&value.get("saved").and_then(Value::as_bool)==Some(true){
+                if let (Some(id),Some(title))=(value["id"].as_u64(),value["title"].as_str()){
+                    trace.task=Some(TaskCard{id,title:title.to_owned(),status:value["status"].as_str().unwrap_or("待办").to_owned()});
+                }
+            }
+        }
+    }
+    fn change_access(&mut self,full:bool){
+        if self.settings.full_access==full{return;}
+        let mut draft=self.settings.clone();draft.full_access=full;
+        if draft.model.trim().is_empty(){self.settings.full_access=full;return;}
+        match draft.save(&self.dir.join("ai-settings.json")){
+            Ok(())=>{self.settings=draft;self.message.clear();}
+            Err(e)=>self.message=format!("权限保存失败：{e}")
+        }
     }
     pub fn show(&mut self,ctx:&Context){
         if !self.visible{return;}
         let w=ctx.available_rect().width();let max=(w-540.).clamp(280.,650.);let min=280_f32.min(max);
-        egui::SidePanel::right("ai-chat").default_width(330_f32.min(max)).min_width(min).max_width(max).resizable(true)
-            .frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(12,10))).show(ctx,|ui|{
+        egui::SidePanel::right("ai-chat").default_width((w*0.36).clamp(310.,470.).min(max)).min_width(min).max_width(max).resizable(true)
+            .frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(16,10))).show(ctx,|ui|{
             // A single compact toolbar, with no repeated sender labels.
             ui.horizontal(|ui|{
                 ui.label(RichText::new("AI Chat").font(heading(15.)).color(TEXT));
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     ui.spacing_mut().item_spacing.x=2.;
-                    if ui.add(quiet_button("×")).on_hover_text("收起 AI Chat").clicked(){self.visible=false;}
-                    if ui.add_enabled(!self.busy(),quiet_button("设置")).clicked(){self.setting_draft=Some(self.settings.clone());}
-                    if ui.add_enabled(!self.busy(),quiet_button("＋")).on_hover_text("新对话").clicked(){self.new_confirm=true;}
+                    if chat_icon(ui,Icon::Close,true,"收起 AI Chat").clicked(){self.visible=false;}
+                    if chat_icon(ui,Icon::Gear,!self.busy(),"AI 设置").clicked(){self.setting_draft=Some(self.settings.clone());}
+                    if chat_icon(ui,Icon::Plus,!self.busy(),"新对话").clicked(){self.new_confirm=true;}
                 });
             });
             ui.separator();
@@ -266,7 +305,8 @@ impl ChatPanel {
                 }
                 if !self.message.is_empty(){egui::ScrollArea::vertical().id_salt("chat-errors").max_height(70.).show(ui,|ui|{ui.label(RichText::new(&self.message).size(12.).color(RED));});}
                 if self.busy(){ui.label(RichText::new(&self.status).size(11.).color(MUTED));}
-                Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1_f32,LINE)).corner_radius(8).inner_margin(8).show(ui,|ui|{
+                ui.add_space(4.);
+                Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1_f32,Color32::from_rgb(218,217,213))).corner_radius(10).inner_margin(10).show(ui,|ui|{
                     ui.set_min_width(ui.available_width());
                     if !self.references.is_empty(){
                         let mut remove=None;
@@ -277,8 +317,9 @@ impl ChatPanel {
                                     ui.push_id(index,|ui|{
                                         Frame::new().fill(SELECT_ROW).corner_radius(4).inner_margin(egui::Margin::symmetric(5,2)).show(ui,|ui|{
                                             ui.horizontal(|ui|{
-                                                ui.label(RichText::new(reference_label(reference)).size(11.).color(BLUE)).on_hover_text(reference_tooltip(reference));
-                                                if ui.add(quiet_button("×")).on_hover_text("移除引用").clicked(){remove=Some(index);}
+                                                paint_note_icon(ui,BLUE);
+                                                ui.label(RichText::new(reference_label(reference)).size(12.).color(BLUE)).on_hover_text(reference_tooltip(reference));
+                                                if chat_icon(ui,Icon::CloseSmall,true,"移除引用").clicked(){remove=Some(index);}
                                             });
                                         });
                                     });
@@ -290,46 +331,59 @@ impl ChatPanel {
                     let enabled=!self.busy();
                     let send_key=chat_input(ui,&mut self.input,enabled,&mut self.input_ime,&mut self.focus_input,!self.references.is_empty());
                     ui.separator();
-                    let mut send=false;
+                    let mut send=false;let mut access=self.settings.full_access;
                     ui.horizontal(|ui|{
-                        let model=if self.settings.model.trim().is_empty(){"选择模型"}else{&self.settings.model};
-                        let short=abbrev(model,12);
-                        if ui.add_enabled(enabled,quiet_button(&short)).on_hover_text(model).clicked(){self.setting_draft=Some(self.settings.clone());}
+                        ui.spacing_mut().item_spacing.x=8.;
+                        let enabled=!self.busy();
+                        ui.add_enabled_ui(enabled,|ui|{
+                            let model=if self.settings.model.trim().is_empty(){"选择模型"}else{&self.settings.model};
+                            let short=abbrev(model,12);
+                            egui::ComboBox::from_id_salt("chat-model-combo").width(86.).icon(super::chevron).selected_text(RichText::new(&short).size(12.)).show_ui(ui,|ui|{
+                                ui.label(RichText::new(model).size(12.).color(MUTED));
+                                if ui.button("模型设置…").clicked(){self.setting_draft=Some(self.settings.clone());ui.close_menu();}
+                            }).response.on_hover_text(model);
+                            egui::ComboBox::from_id_salt("chat-access-combo").width(96.).icon(super::chevron).selected_text(RichText::new(if access{"Full Access"}else{"确认模式"}).size(12.)).show_ui(ui,|ui|{
+                                ui.selectable_value(&mut access,true,"Full Access");ui.selectable_value(&mut access,false,"确认模式");
+                            }).response.on_hover_text("仅限 Todo / Note 工具");
+                        });
                         ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                            ui.spacing_mut().item_spacing.x=4.;
-                            if self.busy(){if ui.add(action_button("停止")).clicked(){self.cancel_run();}}
-                            else{send=ui.add_enabled(!self.input.trim().is_empty()||!self.references.is_empty(),action_button("发送")).clicked();}
-                            let mode=if self.settings.full_access{"Full Access"}else{"确认模式"};
-                            if ui.add_enabled(enabled,quiet_button(mode)).on_hover_text(if self.settings.full_access{"Todo / Note 工具直接执行；点击可修改权限"}else{"写入前确认；点击可修改权限"}).clicked(){self.setting_draft=Some(self.settings.clone());}
+                            if self.busy(){if chat_icon(ui,Icon::Stop,true,"停止生成").clicked(){self.cancel_run();}}
+                            else{send=chat_icon(ui,Icon::Send,!self.input.trim().is_empty()||!self.references.is_empty(),"发送（Enter）").clicked();}
                         });
                     });
+                    if access!=self.settings.full_access{self.change_access(access);}
                     if send||send_key{self.send(ctx);}
                 });
             });
             egui::ScrollArea::vertical().id_salt("chat-history").auto_shrink([false,false]).stick_to_bottom(true).max_height(ui.available_height()).show(ui,|ui|{
                 ui.set_width(ui.available_width());ui.spacing_mut().item_spacing.y=4.;
                 if self.log.lines.is_empty(){ui.add_space(16.);ui.label(RichText::new("有什么可以帮你？").font(heading(15.)).color(TEXT));ui.label(RichText::new("查询任务、整理笔记，或直接提问。").size(12.).color(MUTED));}
+                let mut cards=vec![];
                 for (index,line) in self.log.lines.iter().enumerate(){
                     if line.role=="user"{
-                        ui.add_space(6.);
-                        Frame::new().fill(SELECT_ROW).corner_radius(8).inner_margin(9).show(ui,|ui|{
-                            ui.set_min_width(ui.available_width());
-                            for reference in &line.references{
-                                ui.label(RichText::new(reference_label(reference)).size(11.).color(BLUE)).on_hover_text(reference_tooltip(reference));
-                            }
-                            if !line.text.is_empty(){ui.label(&line.text);}
-                        });
+                        cards.clear();ui.add_space(9.);
+                        user_bubble(ui,line);
                     } else if line.role=="tool" {
-                        ui.add_space(2.);
-                        Frame::new().fill(BG).corner_radius(4).inner_margin(egui::Margin::symmetric(7,4)).show(ui,|ui|{
-                            ui.label(RichText::new(&line.text).size(11.).color(MUTED));
-                        });
+                        ui.add_space(5.);
+                        if let Some(trace)=&line.trace{
+                            let expanded=self.expanded_tools.contains(&index);
+                            if tool_row(ui,trace,expanded,true).clicked(){
+                                if expanded{self.expanded_tools.remove(&index);}else{self.expanded_tools.insert(index);}
+                            }
+                            if expanded{tool_details(ui,index,trace);}
+                            if let Some(card)=&trace.task{cards.push(card.clone());}
+                        }else{
+                            let legacy=legacy_tool_trace(&line.text);
+                            tool_row(ui,&legacy,false,false);
+                        }
                     } else {
-                        ui.add_space(6.);
+                        ui.add_space(8.);
                         ui.push_id(("chat-md",index),|ui|render_markdown(ui,&mut self.md_cache,&line.text));
+                        for card in cards.drain(..){if task_card(ui,&card).clicked(){self.open_task=Some(card.id);}}
                     }
                 }
-                if !self.streaming.is_empty(){ui.add_space(6.);ui.push_id("stream-md",|ui|render_markdown(ui,&mut self.md_cache,&self.streaming));}
+                if !self.streaming.is_empty(){ui.add_space(8.);ui.push_id("stream-md",|ui|render_markdown(ui,&mut self.md_cache,&self.streaming));}
+                for card in cards.drain(..){if task_card(ui,&card).clicked(){self.open_task=Some(card.id);}}
             });
         });
         self.dialogs(ctx);
@@ -365,21 +419,234 @@ impl ChatPanel {
             egui::Window::new("新对话").collapsible(false).resizable(false).show(ctx,|ui|{
                 ui.label("清空当前对话记录，开始新会话？不会修改任务和笔记。");
                 ui.horizontal(|ui|{if ui.button("取消").clicked(){self.new_confirm=false;}
-                    if ui.add(action_button("新对话")).clicked(){self.log=ChatLog::default();self.new_confirm=false;self.message.clear();self.save_log();}});
+                    if ui.add(action_button("新对话")).clicked(){self.log=ChatLog::default();self.expanded_tools.clear();self.new_confirm=false;self.message.clear();self.save_log();}});
             });
         }
     }
 }
-// CommonMark + GFM tables/strikethrough/task lists. The chat pane may be narrow:
-// allow horizontal scrolling for wide tables without clipping their cells.
-// No file, HTTP or embedded image loaders are enabled.
-fn render_markdown(ui:&mut egui::Ui,cache:&mut CommonMarkCache,text:&str){
-    let width=ui.available_width().max(60.);
-    egui::ScrollArea::horizontal().id_salt("wide-markdown").auto_shrink([false,true]).max_width(width).show(ui,|ui|{
-        ui.set_max_width(width);
-        CommonMarkViewer::new().default_width(Some(width as usize)).explicit_image_uri_scheme(true).show(ui,cache,text);
+#[derive(Clone,Copy)]
+enum Icon{Plus,Gear,Close,CloseSmall,Send,Stop}
+fn chat_icon(ui:&mut egui::Ui,icon:Icon,enabled:bool,hint:&str)->egui::Response{
+    let small=matches!(icon,Icon::CloseSmall);
+    let primary=matches!(icon,Icon::Send|Icon::Stop);
+    let size=if small{20.}else if primary{30.}else{28.};
+    let (r,response)=ui.allocate_exact_size(Vec2::splat(size),if enabled{Sense::click()}else{Sense::hover()});
+    let p=ui.painter();let c=r.center();
+    let fg=if enabled{MUTED}else{Color32::from_rgb(181,179,174)};
+    if primary{p.circle_filled(c,14.,if enabled{BLUE}else{Color32::from_rgb(220,222,223)});}
+    else if enabled&&response.hovered(){p.rect_filled(r,5.,BG);}
+    let stroke=Stroke::new(1.25_f32,if small{BLUE}else{fg});
+    match icon{
+        Icon::Plus=>{p.line_segment([c-Vec2::new(5.,0.),c+Vec2::new(5.,0.)],stroke);p.line_segment([c-Vec2::new(0.,5.),c+Vec2::new(0.,5.)],stroke);},
+        Icon::Close|Icon::CloseSmall=>{let r=if small{3.5}else{5.};p.line_segment([c-Vec2::splat(r),c+Vec2::splat(r)],stroke);p.line_segment([c+Vec2::new(-r,r),c+Vec2::new(r,-r)],stroke);},
+        Icon::Gear=>{
+            p.circle_stroke(c,5.5,stroke);p.circle_stroke(c,2.,stroke);
+            for i in 0..8{let a=i as f32*std::f32::consts::FRAC_PI_4;let v=Vec2::new(a.cos(),a.sin());p.line_segment([c+v*5.5,c+v*7.5],stroke);}
+        },
+        Icon::Send=>{
+            let st=Stroke::new(2_f32,Color32::WHITE);
+            p.line_segment([c+Vec2::new(0.,6.),c+Vec2::new(0.,-5.)],st);
+            p.line_segment([c+Vec2::new(-4.,-1.),c+Vec2::new(0.,-5.)],st);
+            p.line_segment([c+Vec2::new(0.,-5.),c+Vec2::new(4.,-1.)],st);
+        },
+        Icon::Stop=>{p.rect_filled(Rect::from_center_size(c,Vec2::splat(9.)),1.,Color32::WHITE);}
+    }
+    response.on_hover_text(hint)
+}
+fn paint_note_icon(ui:&mut egui::Ui,color:Color32){
+    let (r,_)=ui.allocate_exact_size(Vec2::new(14.,18.),Sense::hover());let c=r.center();let p=ui.painter();let st=Stroke::new(1_f32,color);
+    p.rect_stroke(Rect::from_center_size(c,Vec2::new(12.,15.)),2.,st,egui::StrokeKind::Inside);
+    for y in [-4.,0.,4.]{p.line_segment([c+Vec2::new(-3.,y),c+Vec2::new(3.,y)],st);}
+}
+fn user_bubble(ui:&mut egui::Ui,line:&ChatLine)->egui::Response{
+    let m=(ui.available_width()*0.84-18.).max(68.);
+    let font=FontId::proportional(14.);
+    let text_width=ui.painter().layout(line.text.clone(),font,TEXT,m).size().x;
+    let ref_width=line.references.iter().map(|r|ui.painter().layout(reference_label(r),FontId::proportional(11.),BLUE,m).size().x).fold(0_f32,f32::max);
+    let width=text_width.max(ref_width).max(65.).min(m);
+    ui.with_layout(Layout::right_to_left(Align::Min),|ui|{
+        Frame::new().fill(Color32::from_rgb(232,240,251)).corner_radius(10).inner_margin(egui::Margin::symmetric(12,9)).show(ui,|ui|{
+            ui.set_min_width(width);ui.set_max_width(width);
+            ui.with_layout(Layout::top_down(Align::Min),|ui|{
+                for reference in &line.references{ui.label(RichText::new(reference_label(reference)).size(11.).color(BLUE)).on_hover_text(reference_tooltip(reference));}
+                if !line.text.is_empty(){ui.add(egui::Label::new(RichText::new(&line.text).size(14.).color(TEXT)).wrap());}
+            });
+        }).response
+    }).inner
+}
+fn tool_row(ui:&mut egui::Ui,t:&ToolTrace,expanded:bool,has_details:bool)->egui::Response{
+    let (r,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),25.),if has_details{Sense::click()}else{Sense::hover()});
+    let p=ui.painter();if response.hovered(){p.rect_filled(r,5.,BG);}
+    let c=r.left_center()+Vec2::new(8.,0.);
+    let (icon_color,icon_bg,status)=match t.state.as_str(){
+        "completed"=>(Color32::from_rgb(65,126,82),Color32::from_rgb(235,243,236),"已完成"),
+        "failed"=>(RED,Color32::from_rgb(252,239,236),"未完成"),
+        "cancelled"=>(MUTED,BG,"已中断"),
+        _=>(BLUE,Color32::from_rgb(230,239,250),"执行中"),
+    };
+    p.circle_filled(c,7.,icon_bg);
+    let st=Stroke::new(1.2_f32,icon_color);
+    if t.state=="completed"{p.line_segment([c+Vec2::new(-3.5,0.),c+Vec2::new(-1.,2.5)],st);p.line_segment([c+Vec2::new(-1.,2.5),c+Vec2::new(4.,-3.5)],st);}
+    else if t.state=="failed"||t.state=="cancelled"{p.line_segment([c-Vec2::splat(3.),c+Vec2::splat(3.)],st);p.line_segment([c+Vec2::new(-3.,3.),c+Vec2::new(3.,-3.)],st);}
+    else{p.circle_stroke(c,3.5,st);}
+    let label=if t.subject.is_empty(){tool_name(&t.name).to_owned()}else{format!("{} · {}",tool_name(&t.name),t.subject)};
+    let text_rect=Rect::from_min_max(r.min+Vec2::new(22.,0.),egui::pos2(r.right()-78.,r.bottom()));
+    p.with_clip_rect(text_rect).text(text_rect.left_center(),Align2::LEFT_CENTER,&label,FontId::proportional(12.),MUTED);
+    p.text(r.right_center()-Vec2::new(if has_details{17.}else{3.},0.),Align2::RIGHT_CENTER,status,FontId::proportional(11.),MUTED);
+    if has_details{
+        let c=r.right_center()-Vec2::new(6.,0.);let dir=if expanded{-1.}else{1.};
+        p.line_segment([c+Vec2::new(-3.,-2.*dir),c+Vec2::new(0.,2.*dir)],Stroke::new(1_f32,MUTED));
+        p.line_segment([c+Vec2::new(0.,2.*dir),c+Vec2::new(3.,-2.*dir)],Stroke::new(1_f32,MUTED));
+    }
+    response.on_hover_text(format!("{label} · {status}{}",if has_details{"，点击查看参数及结果"}else{"（旧工具记录）"}))
+}
+fn legacy_tool_trace(text:&str)->ToolTrace{
+    let (name,state)=if let Some((name,outcome))=text.rsplit_once(" · "){
+        (name,match outcome{"已完成"=>"completed","未完成"=>"failed",_=>"cancelled"})
+    }else if let Some(name)=text.strip_suffix("：完成"){(name,"completed")}
+    else if let Some(name)=text.strip_suffix("：未完成"){(name,"failed")}
+    else{(text.strip_prefix("工具：").unwrap_or(text),"cancelled")};
+    ToolTrace{call_id:String::new(),name:name.into(),subject:String::new(),args:String::new(),result:String::new(),state:state.into(),task:None}
+}
+fn readable_json(s:&str)->String{serde_json::from_str::<Value>(s).ok().and_then(|v|serde_json::to_string_pretty(&v).ok()).unwrap_or_else(||s.to_owned())}
+fn tool_details(ui:&mut egui::Ui,index:usize,t:&ToolTrace){
+    Frame::new().fill(BG).stroke(Stroke::new(1_f32,LINE)).corner_radius(6).inner_margin(8).show(ui,|ui|{
+        ui.set_min_width(ui.available_width());
+        egui::ScrollArea::vertical().id_salt(("tool-details",index)).max_height(155.).auto_shrink([false,true]).show(ui,|ui|{
+            ui.label(RichText::new("参数").font(heading(11.)).color(MUTED));
+            ui.add(egui::Label::new(RichText::new(readable_json(&t.args)).size(12.)).wrap().selectable(true));
+            if !t.result.is_empty(){
+                ui.separator();ui.label(RichText::new("结果").font(heading(11.)).color(MUTED));
+                ui.add(egui::Label::new(RichText::new(readable_json(&t.result)).size(12.)).wrap().selectable(true));
+            }
+        });
     });
 }
+fn task_card(ui:&mut egui::Ui,card:&TaskCard)->egui::Response{
+    let w=(ui.available_width()*0.74).clamp(158.,235.);
+    let (r,response)=ui.allocate_exact_size(Vec2::new(w,32.),Sense::click());let p=ui.painter();
+    p.rect_filled(r,6.,if response.hovered(){Color32::from_rgb(236,242,249)}else{BG});p.rect_stroke(r,6.,Stroke::new(1_f32,LINE),egui::StrokeKind::Inside);
+    let c=r.left_center()+Vec2::new(15.,0.);
+    p.rect_stroke(Rect::from_center_size(c,Vec2::splat(13.)),2.,Stroke::new(1_f32,MUTED),egui::StrokeKind::Inside);
+    let title_rect=Rect::from_min_max(r.min+Vec2::new(28.,0.),egui::pos2(r.right()-75.,r.bottom()));
+    p.with_clip_rect(title_rect).text(title_rect.left_center(),Align2::LEFT_CENTER,&card.title,FontId::proportional(13.),TEXT);
+    let badge=Rect::from_center_size(r.right_center()-Vec2::new(36.,0.),Vec2::new(60.,21.));
+    let status=match card.status.as_str(){"进行中"=>super::model::Status::Doing,"阻塞"=>super::model::Status::Blocked,"已完成"=>super::model::Status::Done,_=>super::model::Status::Todo};
+    let (fg,bg)=super::color(status);
+    p.rect_filled(badge,4.,bg);p.text(badge.center(),Align2::CENTER_CENTER,status.label(),FontId::proportional(11.),fg);
+    response.on_hover_text(format!("打开任务：{}",card.title))
+}
+fn tool_subject(args:&str)->String{
+    let Ok(v)=serde_json::from_str::<Value>(args)else{return String::new()};
+    v.get("title").or_else(||v.get("query")).and_then(Value::as_str).filter(|s|!s.is_empty()).map(str::to_owned)
+        .or_else(||v.get("id").and_then(Value::as_u64).map(|id|format!("#{id}"))).unwrap_or_default()
+}
+fn safe_tool_text(text:String,key:&str)->String{if key.is_empty(){text}else{text.replace(key,"[已隐藏]")}}
+
+// Render GFM tables at the full conversation width, with wrapped cells and
+// a horizontal scrollbar only when the table's minimum widths cannot fit.
+// Non-table content remains with the CommonMark renderer.
+fn render_markdown(ui:&mut egui::Ui,cache:&mut CommonMarkCache,text:&str){
+    use pulldown_cmark::{Parser,Options,Event,Tag,TagEnd};
+    let mut tables=vec![];let mut start=None;
+    for (event,range) in Parser::new_ext(text,Options::ENABLE_TABLES).into_offset_iter(){
+        match event{
+            Event::Start(Tag::Table(_))=>start=Some(range.start),
+            Event::End(TagEnd::Table)=>if let Some(a)=start.take(){tables.push(a..range.end);},
+            _=>{}
+        }
+    }
+    let width=ui.available_width().max(60.);
+    let mut offset=0;
+    let ordinary=|ui:&mut egui::Ui,cache:&mut CommonMarkCache,chunk:&str|{
+        if !chunk.trim().is_empty(){
+            CommonMarkViewer::new().default_width(Some(width as usize)).explicit_image_uri_scheme(true).show(ui,cache,chunk);
+        }
+    };
+    for (i,range) in tables.into_iter().enumerate(){
+        ordinary(ui,cache,&text[offset..range.start]);
+        render_gfm_table(ui,i,&text[range.clone()]);
+        offset=range.end;
+        ui.add_space(6.);
+    }
+    ordinary(ui,cache,&text[offset..]);
+}
+fn render_gfm_table(ui:&mut egui::Ui,index:usize,text:&str){
+    use pulldown_cmark::{Parser,Options,Event,Tag,TagEnd};
+    use egui::text::{LayoutJob,TextFormat};
+    let mut rows:Vec<Vec<LayoutJob>>=vec![];
+    let mut row=vec![];let mut cell=LayoutJob::default();let mut header=false;
+    let mut strong=false;let mut italic=false;let mut strike=false;let mut active=false;
+    let append=|job:&mut LayoutJob,t:&str,header:bool,strong:bool,italic:bool,strike:bool,code:bool|{
+        let fmt=TextFormat{
+            font_id:if header||strong{heading(12.5)}else if code{FontId::monospace(12.5)}else{FontId::proportional(12.5)},
+            color:TEXT,italics:italic,strikethrough:if strike{Stroke::new(1_f32,MUTED)}else{Stroke::NONE},
+            background:if code{BG}else{Color32::TRANSPARENT},line_height:Some(19.),..Default::default()
+        };
+        job.append(t,0.,fmt);
+    };
+    for ev in Parser::new_ext(text,Options::ENABLE_TABLES|Options::ENABLE_STRIKETHROUGH){
+        match ev{
+            Event::Start(Tag::TableHead)=>header=true,
+            Event::Start(Tag::TableCell)=>{cell=LayoutJob::default();active=true;strong=false;italic=false;strike=false;},
+            Event::End(TagEnd::TableCell)=>{row.push(std::mem::take(&mut cell));active=false;},
+            Event::End(TagEnd::TableHead)=>{header=false;if !row.is_empty(){rows.push(std::mem::take(&mut row));}},
+            Event::End(TagEnd::TableRow)=>{if !row.is_empty(){rows.push(std::mem::take(&mut row));}},
+            Event::Start(Tag::Strong)=>strong=true,Event::End(TagEnd::Strong)=>strong=false,
+            Event::Start(Tag::Emphasis)=>italic=true,Event::End(TagEnd::Emphasis)=>italic=false,
+            Event::Start(Tag::Strikethrough)=>strike=true,Event::End(TagEnd::Strikethrough)=>strike=false,
+            Event::Text(t) if active=>append(&mut cell,&t,header,strong,italic,strike,false),
+            Event::Code(t) if active=>append(&mut cell,&t,header,strong,italic,strike,true),
+            Event::SoftBreak|Event::HardBreak if active=>append(&mut cell,"\n",header,strong,italic,strike,false),
+            _=>{}
+        }
+    }
+    if !row.is_empty(){rows.push(row);}
+    let cols=rows.iter().map(|r|r.len()).max().unwrap_or(0);
+    if cols==0{return;}
+    let mut widths=vec![64_f32;cols];
+    for row in &rows{
+        for (i,cell) in row.iter().enumerate(){
+            let measured=ui.painter().layout_job(cell.clone()).size().x;
+            widths[i]=widths[i].max((measured+18.).clamp(64.,224.));
+        }
+    }
+    let avail=ui.available_width().max(64.);
+    let sum: f32=widths.iter().sum();
+    if sum<avail{for w in &mut widths{*w+=(avail-sum)/cols as f32;}}
+    let w: f32=widths.iter().sum();
+    let laid:Vec<_>=rows.iter().map(|row|{
+        let mut galleys=vec![];let mut height=29_f32;
+        for (i,cell) in row.iter().enumerate(){
+            let mut cell=cell.clone();cell.wrap.max_width=(widths[i]-18.).max(25.);
+            let galley=ui.painter().layout_job(cell);height=height.max(galley.size().y+14.);galleys.push(galley);
+        }
+        (height,galleys)
+    }).collect();
+    let h: f32=laid.iter().map(|r|r.0).sum();
+    egui::ScrollArea::horizontal().id_salt(("gfm-wide",index)).auto_shrink([false,true]).max_width(avail).show(ui,|ui|{
+        let (r,response)=ui.allocate_exact_size(Vec2::new(w,h),Sense::click());let p=ui.painter();
+        p.rect_filled(r,6.,Color32::WHITE);
+        if let Some((header_height,_))=laid.first(){
+            p.rect_filled(Rect::from_min_size(r.min,Vec2::new(w,*header_height)),egui::CornerRadius{nw:6,ne:6,sw:0,se:0},Color32::from_rgb(246,246,244));
+        }
+        let mut y=r.top();
+        for (row_idx,(height,galleys)) in laid.iter().enumerate(){
+            if row_idx>0{p.line_segment([egui::pos2(r.left(),y),egui::pos2(r.right(),y)],Stroke::new(1_f32,LINE));}
+            let mut x=r.left();
+            for (col,galley) in galleys.iter().enumerate(){
+                let cell_rect=Rect::from_min_size(egui::pos2(x+9.,y+5.),Vec2::new((widths[col]-18.).max(20.),height-10.));
+                p.with_clip_rect(cell_rect).galley(egui::pos2(x+9.,y+(height-galley.size().y)/2.),galley.clone(),TEXT);
+                x+=widths[col];
+            }
+            y+=height;
+        }
+        let mut x=r.left();for width in widths.iter().take(cols-1){x+=width;p.line_segment([egui::pos2(x,r.top()),egui::pos2(x,r.bottom())],Stroke::new(1_f32,LINE));}
+        p.rect_stroke(r,6.,Stroke::new(1_f32,LINE),egui::StrokeKind::Inside);
+        response.context_menu(|ui|{if ui.button("复制 Markdown 表格").clicked(){ui.ctx().copy_text(text.to_owned());ui.close_menu();}});
+    });
+}
+
 // Shift+Enter inserts a newline. Plain Enter sends, but never send when an IME
 // candidate is being composed or committed (Chinese/Japanese input).
 fn chat_input(ui:&mut egui::Ui,text:&mut String,enabled:bool,ime:&mut bool,focus:&mut bool,has_reference:bool)->bool{
@@ -443,8 +710,8 @@ async fn run_agent(settings:Settings,mut history:Conversation,prompt:String,brid
         };
         match event{
             Some(Ok(AgentEvent::TextDelta(t)))=>bridge.emit(WorkerEvent::Text(t)),
-            Some(Ok(AgentEvent::ToolCall(t)))=>bridge.emit(WorkerEvent::ToolStatus(format!("工具：{}",t.name))),
-            Some(Ok(AgentEvent::ToolResult{tool,is_error,..}))=>bridge.emit(WorkerEvent::ToolStatus(format!("{}：{}",tool,if is_error{"未完成"}else{"完成"}))),
+            Some(Ok(AgentEvent::ToolCall(t)))=>bridge.emit(WorkerEvent::ToolStarted{call_id:t.id,name:t.name,args:safe_tool_text(t.arguments.to_string(),&key)}),
+            Some(Ok(AgentEvent::ToolResult{tool,call_id,content,is_error}))=>bridge.emit(WorkerEvent::ToolFinished{call_id,name:tool,result:safe_tool_text(content.to_string(),&key),failed:is_error}),
             Some(Ok(AgentEvent::Finished(r)))=>{history.append(&r);bridge.emit(WorkerEvent::Done(history,Some(r.answer),None));return},
             Some(Err(e))=>{history.append_interrupted(&stream.progress());bridge.emit(WorkerEvent::Done(history,None,Some(safe_error(e,&key))));return},
             None=>{history.append_interrupted(&stream.progress());bridge.emit(WorkerEvent::Done(history,None,Some("响应提前结束".into())));return},
@@ -507,7 +774,7 @@ mod tests{
         assert!(panel.visible);assert!(!panel.busy());assert_eq!(panel.references,vec![excerpt.clone()]);
         assert!(panel.input.is_empty());let prompt=build_user_prompt("总结", &panel.references);
         assert!(prompt.contains("联调记录（ID 9），第 3-5 行"));assert!(prompt.contains(&excerpt.text));assert!(prompt.starts_with("总结"));
-        let line=ChatLine{role:"user".into(),text:"总结".into(),references:vec![excerpt]};
+        let line=ChatLine{role:"user".into(),text:"总结".into(),references:vec![excerpt],trace:None};
         let saved:ChatLine=serde_json::from_str(&serde_json::to_string(&line).unwrap()).unwrap();assert_eq!(saved.references,line.references);
         let old:ChatLine=serde_json::from_str(r#"{"role":"user","text":"旧对话"}"#).unwrap();assert!(old.references.is_empty());
     }
@@ -535,8 +802,8 @@ mod tests{
     fn markdown_table_renders_cells_instead_of_pipe_delimiters_and_ui_hides_sender_tags(){
         let ctx=Context::default();super::super::configure(&ctx);
         let dir=tempfile::tempdir().unwrap();let mut panel=ChatPanel::load(dir.path().to_path_buf());
-        panel.log.lines.push(ChatLine{role:"user".into(),text:"列出笔记".into(),references:vec![]});
-        panel.log.lines.push(ChatLine{role:"assistant".into(),text:"# 笔记\n\n| ID | 标题 | 摘要 | 时间 |\n|---|---|---|---|\n| 1 | 工作记录 | 第一条 | 12-25 |\n\n- **正文**\n\n```text\n示例代码\n```".into(),references:vec![]});
+        panel.log.lines.push(ChatLine{role:"user".into(),text:"列出笔记".into(),references:vec![],trace:None});
+        panel.log.lines.push(ChatLine{role:"assistant".into(),text:"# 笔记\n\n| ID | 标题 | 摘要 | 时间 |\n|---|---|---|---|\n| 1 | 工作记录 | 第一条 | 12-25 |\n\n- **正文**\n\n```text\n示例代码\n```".into(),references:vec![],trace:None});
         let size=egui::vec2(1360.,860.);
         let render=|panel:&mut ChatPanel|ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()},|ctx|panel.show(ctx));
         render(&mut panel);let out=render(&mut panel);
@@ -547,6 +814,72 @@ mod tests{
         assert!(!found.iter().any(|s|s.contains("|---")));
         assert!(!found.iter().any(|s|s=="你"||s=="AI"));
         assert!(found.iter().any(|s|s=="Full Access"));
+    }
+    #[test]
+    fn approved_layout_renders_right_aligned_bubbles_and_expandable_tool_cards(){
+        let ctx=Context::default();super::super::configure(&ctx);
+        let line=ChatLine{role:"user".into(),text:"短消息".into(),references:vec![],trace:None};
+        let mut bubble=Rect::NOTHING;let mut area=Rect::NOTHING;
+        let _=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(500.,400.))),..Default::default()},|ctx|egui::CentralPanel::default().show(ctx,|ui|{area=ui.available_rect_before_wrap();bubble=user_bubble(ui,&line).rect;}).inner);
+        assert!(bubble.width()<area.width()*0.8,"short messages must not span the whole pane: {bubble:?} {area:?}");
+        assert!((bubble.right()-area.right()).abs()<4.,"user bubble must align right: {bubble:?} {area:?}");
+        let d=tempfile::tempdir().unwrap();let mut panel=ChatPanel::load(d.path().to_path_buf());
+        panel.record_tool_start("call1".into(),"create_task".into(),r#"{"title":"接口联调"}"#.into());
+        panel.record_tool_finish("call1".into(),"create_task".into(),r#"{"id":3,"title":"接口联调","status":"待办","saved":true}"#.into(),false);
+        let trace=panel.log.lines[0].trace.as_ref().unwrap();assert_eq!(trace.subject,"接口联调");assert_eq!(trace.task.as_ref().unwrap().id,3);
+        assert_eq!(panel.log.lines.len(),1,"start/result should coalesce");
+        let loaded:ChatLine=serde_json::from_value(serde_json::to_value(&panel.log.lines[0]).unwrap()).unwrap();assert_eq!(loaded.trace.unwrap().task.unwrap().id,3);
+        let old:ChatLine=serde_json::from_str(r#"{"role":"tool","text":"旧工具"}"#).unwrap();assert!(old.trace.is_none());
+        panel.log.lines.push(ChatLine{role:"assistant".into(),text:"已创建接口联调任务。".into(),references:vec![],trace:None});
+        let frame=|panel:&mut ChatPanel,events:Vec<egui::Event>|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(1440.,860.))),events,..Default::default()},|ctx|panel.show(ctx));
+        fn pos(s:&egui::Shape,needle:&str)->Option<egui::Pos2>{match s{egui::Shape::Text(t) if t.galley.text()==needle=>Some(t.pos+t.galley.rect.size()*0.5),egui::Shape::Vec(v)=>v.iter().find_map(|s|pos(s,needle)),_=>None}}
+        let click=|panel:&mut ChatPanel,point:egui::Pos2|{for pressed in [true,false]{frame(panel,vec![egui::Event::PointerMoved(point),egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]);}};
+        frame(&mut panel,vec![]);let out=frame(&mut panel,vec![]);
+        let tool=out.shapes.iter().find_map(|s|pos(&s.shape,"新建任务 · 接口联调")).unwrap();click(&mut panel,tool);assert!(panel.expanded_tools.contains(&0));
+        let out=frame(&mut panel,vec![]);assert!(out.shapes.iter().any(|s|pos(&s.shape,"参数").is_some()));
+        click(&mut panel,tool);assert!(panel.expanded_tools.is_empty());
+        let out=frame(&mut panel,vec![]);let card=out.shapes.iter().find_map(|s|pos(&s.shape,"接口联调")).unwrap();click(&mut panel,card);assert_eq!(panel.take_open_task(),Some(3));
+    }
+    #[test]
+    fn optional_chat_snapshot(){
+        use super::super::*;
+        let Some(dir)=std::env::var_os("TODO_UI_SNAPSHOT").map(PathBuf::from) else{return};
+        fs::create_dir_all(&dir).unwrap();let sandbox=tempfile::tempdir().unwrap();let ctx=Context::default();configure(&ctx);
+        let mut notes=NoteWorkspace::empty(sandbox.path().join("notes.json"));
+        let body="联调目标\n确认接口协议及请求参数，完成端到端测试。\n\n接口清单\nGET /api/v1/messages  拉取消息\nGET /health  健康检查\nPOST /api/v1/tasks  创建任务\n\n待确认事项\n检查鉴权失败和空队列处理。\n记录结果并同步给相关人员。";
+        let id=notes.agent_write(None,Some("接口联调记录".into()),Some(body.into())).unwrap()["id"].as_u64().unwrap();
+        let mut chat=ChatPanel::load(sandbox.path().to_path_buf());chat.settings.model="gpt-5.2".into();
+        chat.log.lines.push(ChatLine{role:"user".into(),text:"整理一下这篇笔记里的接口。".into(),references:vec![],trace:None});
+        chat.record_tool_start("read1".into(),"read_note".into(),format!("{{\"id\":{id}}}"));
+        chat.record_tool_finish("read1".into(),"read_note".into(),json!({"id":id,"title":"接口联调记录","body":body}).to_string(),false);
+        chat.log.lines.push(ChatLine{role:"assistant".into(),text:"笔记中记录了 3 个接口，整理如下：\n\n| 方法 | 路径 | 用途 |\n|---|---|---|\n| GET | /messages | 拉取消息 |\n| GET | /health | 健康检查 |\n| POST | /tasks | 创建任务 |\n\n建议先确认鉴权失败和空队列的处理。".into(),references:vec![],trace:None});
+        chat.log.lines.push(ChatLine{role:"user".into(),text:"把联调工作加到 Todo。".into(),references:vec![],trace:None});
+        chat.record_tool_start("create1".into(),"create_task".into(),json!({"title":"接口联调"}).to_string());
+        chat.record_tool_finish("create1".into(),"create_task".into(),json!({"id":1,"title":"接口联调","status":"待办","saved":true}).to_string(),false);
+        chat.log.lines.push(ChatLine{role:"assistant".into(),text:"已创建「接口联调」任务。".into(),references:vec![],trace:None});
+        chat.references.push(super::super::notes::NoteExcerpt{id,title:"接口联调记录".into(),start_line:5,end_line:7,text:"GET /api/v1/messages\nGET /health\nPOST /api/v1/tasks".into()});
+        let mut app=TodoApp{module:Module::Note,notes,chat,db:Database::default(),path:sandbox.path().join("tasks.json"),draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+        let size=Vec2::new(1440.,860.);let mut updates=vec![];let mut final_meshes=vec![];
+        for i in 0..4{
+            let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
+            let output=ctx.run(raw,|ctx|{app.navigation(ctx);app.chat.show(ctx);app.notes.show(ctx);});
+            for (n,(id,delta)) in output.textures_delta.set.into_iter().enumerate(){
+                let size=delta.image.size();let pixels:Vec<u8>=match delta.image{
+                    egui::ImageData::Color(im)=>im.pixels.iter().flat_map(|p|p.to_array()).collect(),
+                    egui::ImageData::Font(im)=>im.srgba_pixels(None).flat_map(|p|p.to_array()).collect()
+                };
+                let file=format!("chat-texture-{i}-{n}.rgba");fs::write(dir.join(&file),pixels).unwrap();
+                updates.push(json!({"id":format!("{id:?}"),"pos":delta.pos,"size":size,"file":file}));
+            }
+            final_meshes=ctx.tessellate(output.shapes,output.pixels_per_point).into_iter().filter_map(|p|{
+                if let egui::epaint::Primitive::Mesh(m)=p.primitive{
+                    let vertices:Vec<_>=m.vertices.iter().map(|v|json!([v.pos.x,v.pos.y,v.uv.x,v.uv.y,v.color.to_array()])).collect();
+                    Some(json!({"clip":[p.clip_rect.min.x,p.clip_rect.min.y,p.clip_rect.max.x,p.clip_rect.max.y],"id":format!("{:?}",m.texture_id),"vertices":vertices,"indices":m.indices}))
+                }else{None}
+            }).collect();
+        }
+        fs::write(dir.join("scene-chat.json"),serde_json::to_vec(&json!({"updates":updates,"meshes":final_meshes,"width":1440,"height":860})).unwrap()).unwrap();
     }
     // Exercise the real AgentAI + GenAI HTTP adapter, streaming tool call and second model round
     // against a local mock endpoint. No paid API or credentials are used.
