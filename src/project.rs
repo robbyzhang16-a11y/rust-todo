@@ -1,5 +1,5 @@
-//! Local hierarchical project configuration. Templates contain independent copies
-//! of local properties; project nodes resolve ancestors first, then the global map.
+//! Local hierarchical project configuration. Copy/paste clones local keys and
+//! descendants; inherited values resolve from the destination ancestry.
 use crate::{action_button, heading, quiet_button, AUTO_SAVE_DELAY, BG, BLUE, HOVER, LINE, MUTED, RED, SELECT_ROW, TEXT};
 use eframe::egui::{self, Align, Align2, Color32, Context, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit, Vec2};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ struct ProjectDb {
     next_id:u64,
     global:BTreeMap<String,String>,
     projects:Vec<Node>,
+    // Legacy v1.4.0 template data is retained on disk, never displayed or modified.
     templates:Vec<Template>,
     selected:u64,
     expanded:BTreeSet<u64>,
@@ -43,9 +44,10 @@ struct ProjectDb {
 impl Default for ProjectDb {
     fn default()->Self{Self{schema_version:1,next_id:1,global:BTreeMap::new(),projects:vec![],templates:vec![],selected:GLOBAL,expanded:BTreeSet::new()}}
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
+#[allow(dead_code)] // Preserve legacy template-address types for old data validation.
 enum Area { Projects, Template(u64) }
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
 struct Target { area:Area, id:u64 }
 impl Target { fn project(id:u64)->Self {Self{area:Area::Projects,id}} }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -141,7 +143,6 @@ impl ProjectDb {
         self.nodes_mut(target.area)?.iter_mut().find(|n|n.id==target.id).map(|n|&mut n.properties).ok_or("节点不存在。".into())
     }
     fn title(&self,target:Target)->&str{if Self::is_global(target){"公共配置"}else{self.node(target).map(|n|n.name.as_str()).unwrap_or("未找到节点")}}
-    fn template_title(&self,id:u64)->&str{self.title(Target{area:Area::Template(id),id})}
     fn depth(&self,target:Target)->usize{
         let mut depth=0;let mut id=Some(target.id);
         while let Some(i)=id{let Some(n)=self.node(Target{area:target.area,id:i})else{break};depth+=1;id=n.parent;if depth>=MAX_DEPTH{break;}}
@@ -175,9 +176,6 @@ impl ProjectDb {
         let name=valid_name(name)?;
         let n=self.node(target).ok_or("不能重命名公共配置或缺失节点。")?;
         if !self.unique(target.area,n.parent,&name,Some(target.id)){return Err("同级节点已经存在这个名称。".into());}
-        if let Area::Template(id)=target.area{
-            if target.id==id&&self.templates.iter().any(|t|t.id!=id&&self.template_title(t.id)==name){return Err("模板名称已存在。".into());}
-        }
         self.nodes_mut(target.area)?.iter_mut().find(|n|n.id==target.id).unwrap().name=name;
         Ok(())
     }
@@ -229,36 +227,61 @@ impl ProjectDb {
         if let Some(old)=old{if old!=key{props.remove(old);}}
         props.insert(key.clone(),value.to_owned());Ok((key,value.to_owned()))
     }
-    fn copy_nodes(&mut self,source:Target,name:&str)->Result<Vec<Node>,String>{
-        let name=valid_name(name)?;
-        if self.node(source).is_none(){return Err("请选择有效的模板或项目节点。".into());}
-        let originals:Vec<_>=self.descendants(source).into_iter().filter_map(|id|self.node(Target{area:source.area,id}).cloned()).collect();
-        if self.node_count()+originals.len()>MAX_NODES{return Err("节点数量已达上限。".into());}
-        let mut remap=HashMap::new();let mut cloned=Vec::with_capacity(originals.len());
-        for original in originals{
-            let id=self.alloc()?;
-            let parent=original.parent.and_then(|p|remap.get(&p).copied());
-            let node_name=if original.id==source.id{name.clone()}else{original.name};
-            remap.insert(original.id,id);
-            cloned.push(Node{id,parent,name:node_name,properties:original.properties});
+    /// A copy is a detached in-memory snapshot, not a reference to the source
+    /// or a system clipboard entry. Secret-bearing local values stay local.
+    fn copy_subtree(&self,source:Target)->Result<ProjectClip,String>{
+        if source.area!=Area::Projects||!self.exists(source){return Err("请选择有效项目节点。".into());}
+        if Self::is_global(source){
+            return Ok(ProjectClip{nodes:vec![Node{id:GLOBAL,parent:None,name:"公共配置 - 副本".into(),properties:self.global.clone()}]});
         }
-        Ok(cloned)
+        let mut nodes:Vec<_>=self.descendants(source).into_iter().filter_map(|id|self.node(Target::project(id)).cloned()).collect();
+        nodes.first_mut().ok_or("找不到复制节点。")?.parent=None;
+        Ok(ProjectClip{nodes})
     }
-    fn create_template(&mut self,name:&str,source:Option<Target>)->Result<u64,String>{
-        let name=valid_name(name)?;
-        if self.templates.iter().any(|t|self.template_title(t.id)==name){return Err("模板名称已存在。".into());}
-        if self.node_count()>=MAX_NODES{return Err("节点数量已达上限。".into());}
-        let nodes=if let Some(source)=source{self.copy_nodes(source,&name)?}else{vec![Node{id:self.alloc()?,parent:None,name,properties:BTreeMap::new()}]};
-        let id=nodes[0].id;self.templates.push(Template{id,nodes});Ok(id)
+    fn paste_subtree(&mut self,clip:&ProjectClip,parent:Option<u64>)->Result<u64,String>{
+        let root=clip.nodes.first().ok_or("没有已复制的节点。")?;
+        if self.node_count()+clip.nodes.len()>MAX_NODES{return Err("节点数量已达上限。".into());}
+        let base_depth=if let Some(parent)=parent{
+            let target=Target::project(parent);
+            if self.node(target).is_none(){return Err("粘贴位置不存在。".into());}
+            self.depth(target)
+        }else{0};
+        let mut remap:HashMap<u64,(u64,usize)>=HashMap::new();
+        let mut cloned=Vec::with_capacity(clip.nodes.len());
+        let mut root_name=root.name.clone();
+        if !self.unique(Area::Projects,parent,&root_name,None){
+            let mut seq=1;
+            loop{
+                let suffix=if seq==1{" - 副本".to_owned()}else{format!(" - 副本 {seq}")};
+                let base:String=root.name.chars().take(MAX_TITLE.saturating_sub(suffix.chars().count())).collect();
+                root_name=format!("{base}{suffix}");
+                if self.unique(Area::Projects,parent,&root_name,None){break;}
+                seq+=1;
+            }
+        }
+        for (idx,original) in clip.nodes.iter().enumerate(){
+            let (new_parent,depth)=if idx==0{(parent,base_depth+1)}else{
+                let (id,depth)=original.parent.and_then(|p|remap.get(&p).copied()).ok_or("复制节点的上级无效。")?;
+                (Some(id),depth+1)
+            };
+            if depth>MAX_DEPTH{return Err("粘贴后节点层级超过限制。".into());}
+            let id=self.alloc()?;
+            remap.insert(original.id,(id,depth));
+            cloned.push(Node{id,parent:new_parent,name:if idx==0{root_name.clone()}else{original.name.clone()},properties:original.properties.clone()});
+        }
+        let new_root=cloned[0].id;
+        if let Some(parent)=parent{self.expanded.insert(parent);}
+        if cloned.len()>1{self.expanded.insert(new_root);}
+        self.projects.extend(cloned);self.selected=new_root;Ok(new_root)
     }
-    fn create_project(&mut self,name:&str,template:Option<u64>)->Result<u64,String>{
-        let name=valid_name(name)?;
-        if !self.unique(Area::Projects,None,&name,None){return Err("项目名称已存在。".into());}
-        let Some(template)=template else{return self.add(Area::Projects,None,&name,BTreeMap::new());};
-        let nodes=self.copy_nodes(Target{area:Area::Template(template),id:template},&name)?;
-        let id=nodes[0].id;self.expanded.insert(id);self.projects.extend(nodes);self.selected=id;Ok(id)
+    fn create_project(&mut self,name:&str)->Result<u64,String>{
+        self.add(Area::Projects,None,name,BTreeMap::new())
     }
+
 }
+
+#[derive(Clone,Debug)]
+struct ProjectClip {nodes:Vec<Node>}
 
 /// The selected project context is an explicit attachment, not an automatic
 /// upload. Secrets identifiable from their key names are masked before AI use.
@@ -293,7 +316,7 @@ fn excerpt(db:&ProjectDb,id:u64)->Option<ProjectExcerpt>{
     }
     Some(ProjectExcerpt{id,title,path:bounded_path(&path),text})
 }
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,Serialize,Deserialize)]
 struct PropertyDraft{
     target:Target,saved_key:Option<String>,saved_value:String,key:String,value:String,focus:bool,
 }
@@ -305,30 +328,84 @@ impl PropertyDraft{
     }
     fn dirty(&self)->bool{self.key!=self.saved_key.as_deref().unwrap_or("")||self.value!=self.saved_value}
 }
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,Serialize,Deserialize)]
 enum Dialog{
-    CreateProject{name:String,template:Option<u64>},
+    CreateProject{name:String},
     AddNode{parent:Target,name:String},
     Rename{target:Target,name:String},
     Delete{target:Target},
-    CreateTemplate{name:String,source:Option<u64>,from_project:bool},
-    DeleteTemplate{id:u64},
 }
 impl Dialog{
-    fn settings(&self)->bool{match self{Self::CreateTemplate{..}|Self::DeleteTemplate{..}=>true,Self::AddNode{parent,..}=>parent.area!=Area::Projects,Self::Rename{target,..}|Self::Delete{target}=>target.area!=Area::Projects,Self::CreateProject{..}=>false}}
+    fn recoverable(&self)->bool{!matches!(self,Self::Delete{..})}
+    fn valid_target(&self,db:&ProjectDb)->bool{
+        match self{
+            Self::CreateProject{..}=>true,
+            Self::AddNode{parent,..}=>parent.area==Area::Projects&&db.node(*parent).is_some(),
+            Self::Rename{target,..}=>target.area==Area::Projects&&db.node(*target).is_some(),
+            Self::Delete{..}=>false,
+        }
+    }
 }
-enum TreeAction{Select(Target),Toggle(Target),Add(Target),Rename(Target),Delete(Target),Attach(u64)}
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+#[serde(default)]
+struct Recovery {
+    draft:Option<PropertyDraft>,
+    dialog:Option<Dialog>,
+}
+impl Recovery{
+    fn is_empty(&self)->bool{self.draft.is_none()&&self.dialog.is_none()}
+    fn path(path:&Path)->PathBuf{path.with_file_name("projects-recovery.json")}
+    fn load(path:&Path)->Result<Option<Self>,String>{
+        let mut file=match fs::File::open(path){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.to_string())};
+        let mut bytes=Vec::new();Read::by_ref(&mut file).take((MAX_FILE+1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+        if bytes.len()>MAX_FILE{return Err("项目恢复文件超出大小限制。".into());}
+        serde_json::from_slice(&bytes).map(Some).map_err(|e|e.to_string())
+    }
+    fn save(&self,path:&Path)->Result<(),String>{
+        if self.is_empty(){
+            return match fs::remove_file(path){Ok(())=>Ok(()),Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.to_string())};
+        }
+        let bytes=serde_json::to_vec(self).map_err(|e|e.to_string())?;
+        if bytes.len()>MAX_FILE{return Err("未保存的内容过大，无法安全恢复。".into());}
+        let parent=path.parent().ok_or("恢复目录无效")?;fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+        let mut tmp=tempfile::NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
+        tmp.write_all(&bytes).map_err(|e|e.to_string())?;tmp.as_file().sync_all().map_err(|e|e.to_string())?;
+        tmp.persist(path).map_err(|e|e.to_string())?;Ok(())
+    }
+}
+enum TreeAction{Select(Target),Toggle(Target),Add(Target),Rename(Target),Delete(Target),Attach(u64),Copy(Target),Paste(Option<u64>)}
 enum PropAction{Edit(String,String),Add,Override(String),Delete(String)}
 
 pub struct ProjectPanel{
     db:ProjectDb,path:PathBuf,load_failed:bool,dirty:bool,next_save:Option<Instant>,error:Option<String>,
-    show_inherited:bool,template_selected:Option<u64>,template_node:Option<u64>,template_expanded:BTreeSet<u64>,
+    show_inherited:bool,clipboard:Option<ProjectClip>,clipboard_notice:String,paste_press_seen:bool,
+    recovery_active:bool,recovery_blocked:bool,update_recovery_written:bool,
     draft:Option<PropertyDraft>,dialog:Option<Dialog>,dialog_error:String,
 }
 impl ProjectPanel{
     pub fn load(dir:PathBuf)->Self{
         let path=dir.join("projects.json");let (db,load_failed,error)=match ProjectDb::load(&path){Ok(db)=>(db,false,None),Err(e)=>(ProjectDb::default(),true,Some(format!("项目读取失败：{e}")))};
-        Self{db,path,load_failed,dirty:false,next_save:None,error,show_inherited:true,template_selected:None,template_node:None,template_expanded:BTreeSet::new(),draft:None,dialog:None,dialog_error:String::new()}
+        let mut panel=Self{db,path,load_failed,dirty:false,next_save:None,error,show_inherited:true,clipboard:None,clipboard_notice:String::new(),paste_press_seen:false,recovery_active:false,recovery_blocked:false,update_recovery_written:false,draft:None,dialog:None,dialog_error:String::new()};
+        match Recovery::load(&Recovery::path(&panel.path)){
+            Ok(Some(mut recovery))=>{
+                if load_failed||recovery.draft.as_ref().is_some_and(|d|d.target.area!=Area::Projects||!panel.db.exists(d.target))
+                    ||recovery.dialog.as_ref().is_some_and(|d|!d.valid_target(&panel.db)){
+                    panel.recovery_blocked=true;
+                    panel.error=Some("项目恢复文件与现有节点不匹配，已保留原文件，暂不覆盖。".into());
+                }else{
+                    if let Some(d)=recovery.draft.as_mut(){
+                        d.focus=true;panel.db.selected=d.target.id;
+                        let mut parent=panel.db.node(d.target).and_then(|n|n.parent);
+                        while let Some(id)=parent{panel.db.expanded.insert(id);parent=panel.db.node(Target::project(id)).and_then(|n|n.parent);}
+                    }
+                    panel.draft=recovery.draft;panel.dialog=recovery.dialog;panel.recovery_active=true;
+                    panel.error=Some("已恢复更新前尚未保存的项目编辑。".into());
+                }
+            }
+            Ok(None)=>{},
+            Err(e)=>{panel.recovery_blocked=true;panel.error=Some(format!("项目恢复文件读取失败，已保留原文件：{e}"));}
+        }
+        panel
     }
     #[cfg(test)]
     pub fn empty(dir:PathBuf)->Self{Self::load(dir)}
@@ -348,7 +425,7 @@ impl ProjectPanel{
         match next.save(&self.path){
             Ok(())=>{self.db=next;self.dirty=false;self.error=None;
                 if let (Some(d),Some((key,value)))=(&mut self.draft,saved){d.key=key.clone();d.saved_key=Some(key);d.saved_value=value;}
-                true
+                if self.recovery_active&&self.dialog.is_none(){self.sync_recovery()}else{true}
             }
             Err(e)=>{self.error=Some(format!("项目保存失败：{e}"));false}
         }
@@ -356,13 +433,44 @@ impl ProjectPanel{
     pub fn auto_save(&mut self,ctx:&Context,now:Instant){
         if let Some(at)=self.next_save{if now>=at{self.flush();ctx.request_repaint();}else{ctx.request_repaint_after(at-now);}}
     }
-    pub fn can_restart(&self)->bool{!self.dirty&&!self.draft.as_ref().is_some_and(PropertyDraft::dirty)&&self.dialog.is_none()}
     pub fn can_leave(&mut self)->bool{self.dialog.is_none()&&self.flush()}
-    pub fn leave_settings(&mut self)->bool{
-        if !self.flush(){return false;}
-        if self.dialog.as_ref().is_some_and(Dialog::settings){self.dialog=None;self.dialog_error.clear();}
-        if self.draft.as_ref().is_some_and(|d|d.target.area!=Area::Projects){self.draft=None;}
-        true
+    fn recovery_snapshot(&self)->Recovery{
+        Recovery{draft:self.draft.clone().filter(PropertyDraft::dirty),dialog:self.dialog.clone().filter(Dialog::recoverable)}
+    }
+    fn sync_recovery(&mut self)->bool{
+        let snapshot=self.recovery_snapshot();
+        if self.recovery_blocked{
+            if snapshot.is_empty(){return true;}
+            self.error=Some("已有无法读取的项目恢复文件，为避免覆盖，暂不能安全重启。".into());return false;
+        }
+        if !self.recovery_active&&snapshot.is_empty(){return true;}
+        let empty=snapshot.is_empty();
+        match snapshot.save(&Recovery::path(&self.path)){
+            Ok(())=>{self.recovery_active=!empty;true}
+            Err(e)=>{self.error=Some(format!("项目恢复保存失败：{e}"));false}
+        }
+    }
+    pub fn has_pending_recovery(&self)->bool{self.recovery_active}
+    /// Flush valid edits; preserve invalid or partially entered text in a local
+    /// atomic recovery file. A pending deletion confirmation is always canceled.
+    pub fn prepare_update_restart(&mut self)->bool{
+        if matches!(self.dialog,Some(Dialog::Delete{..})){self.dialog=None;self.dialog_error.clear();}
+        let existed=self.recovery_active;
+        let saved=self.flush();
+        if !saved&&self.recovery_snapshot().is_empty(){return false;}
+        let ok=self.sync_recovery();
+        if ok&&!existed&&self.recovery_active{self.update_recovery_written=true;}
+        ok
+    }
+    /// A failed updater launch leaves the existing editor untouched. Remove
+    /// only the temporary recovery sidecar produced by this restart attempt;
+    /// a sidecar restored from an older run remains protected.
+    pub fn cancel_update_restart(&mut self)->bool{
+        if !self.update_recovery_written{return true;}
+        match Recovery::default().save(&Recovery::path(&self.path)){
+            Ok(())=>{self.update_recovery_written=false;self.recovery_active=false;true}
+            Err(e)=>{self.error=Some(format!("取消重启后无法清理项目恢复文件：{e}"));false}
+        }
     }
     fn commit(&mut self,next:ProjectDb)->Result<(),String>{
         if self.load_failed{return Err("项目文件读取失败，为保护原文件已禁止写入。".into());}
@@ -372,25 +480,30 @@ impl ProjectPanel{
     fn begin_dialog(&mut self,dialog:Dialog){
         if self.dialog.is_none()&&!self.load_failed&&self.flush(){self.dialog=Some(dialog);self.dialog_error.clear();}
     }
-    pub fn new_project(&mut self){self.begin_dialog(Dialog::CreateProject{name:String::new(),template:None});}
-    fn selected(&self,area:Area)->Target{
-        match area{
-            Area::Projects=>Target::project(self.db.selected),
-            Area::Template(id)=>{let node=self.template_node.filter(|&n|self.db.exists(Target{area,id:n})).unwrap_or(id);Target{area,id:node}}
-        }
-    }
+    pub fn new_project(&mut self){self.begin_dialog(Dialog::CreateProject{name:String::new()});}
+    fn selected(&self,_area:Area)->Target{Target::project(self.db.selected)}
     fn select(&mut self,target:Target){
-        if !self.db.exists(target)||!self.flush(){return;}
+        if target.area!=Area::Projects||!self.db.exists(target)||!self.flush(){return;}
         if self.draft.as_ref().is_some_and(|d|d.target!=target){self.draft=None;}
-        match target.area{
-            Area::Projects=>{if self.db.selected!=target.id{self.db.selected=target.id;self.mark_dirty(Instant::now());}},
-            Area::Template(id)=>{self.template_selected=Some(id);self.template_node=Some(target.id);}
-        }
+        if self.db.selected!=target.id{self.db.selected=target.id;self.mark_dirty(Instant::now());}
     }
     fn expand(&mut self,t:Target){
-        match t.area{
-            Area::Projects=>{if !self.db.expanded.remove(&t.id){self.db.expanded.insert(t.id);}self.mark_dirty(Instant::now());}
-            Area::Template(_)=>{if !self.template_expanded.remove(&t.id){self.template_expanded.insert(t.id);}}
+        if !self.db.expanded.remove(&t.id){self.db.expanded.insert(t.id);}self.mark_dirty(Instant::now());
+    }
+    fn copy_node(&mut self,target:Target){
+        if !self.flush()||self.load_failed{return;}
+        match self.db.copy_subtree(target){
+            Ok(clip)=>{self.clipboard_notice=format!("已复制 {} 个节点",clip.nodes.len());self.clipboard=Some(clip);}
+            Err(e)=>self.error=Some(e),
+        }
+    }
+    fn paste_node(&mut self,parent:Option<u64>){
+        if !self.flush()||self.load_failed{return;}
+        let Some(clip)=self.clipboard.as_ref()else{return;};
+        let mut next=self.db.clone();
+        match next.paste_subtree(clip,parent).and_then(|id|self.commit(next).map(|_|id)){
+            Ok(id)=>{self.draft=None;self.clipboard_notice=format!("已粘贴：{}",self.db.title(Target::project(id)));}
+            Err(e)=>self.error=Some(e),
         }
     }
     fn tree_action(&mut self,a:TreeAction)->Option<ProjectExcerpt>{
@@ -401,6 +514,8 @@ impl ProjectPanel{
             TreeAction::Rename(t)=>self.begin_dialog(Dialog::Rename{target:t,name:self.db.title(t).to_owned()}),
             TreeAction::Delete(t)=>self.begin_dialog(Dialog::Delete{target:t}),
             TreeAction::Attach(id)=>{if self.flush(){self.select(Target::project(id));return excerpt(&self.db,id);}}
+            TreeAction::Copy(t)=>self.copy_node(t),
+            TreeAction::Paste(parent)=>self.paste_node(parent),
         }
         None
     }
@@ -473,35 +588,38 @@ impl ProjectPanel{
         else{ui.label(RichText::new(if self.dirty||self.draft.as_ref().is_some_and(PropertyDraft::dirty){"自动保存中…"}else{"已自动保存"}).size(12.).color(MUTED));}
     }
     fn draw_tree(&self,ui:&mut egui::Ui,area:Area,max_height:f32)->Option<TreeAction>{
-        let mut action=None;let selected=self.selected(area);let expanded=if area==Area::Projects{&self.db.expanded}else{&self.template_expanded};
+        let mut action=None;let selected=self.selected(area);let expanded=&self.db.expanded;
         let nodes=self.db.nodes(area);
         let mut children:HashMap<Option<u64>,Vec<&Node>>=HashMap::new();
         for n in nodes{children.entry(n.parent).or_default().push(n);}
         let mut stack:Vec<_>=children.get(&None).into_iter().flat_map(|v|v.iter().rev().map(|n|(*n,0_usize))).collect();
         egui::ScrollArea::vertical().id_salt(("project-tree-scroll",area)).auto_shrink([false,true]).max_height(max_height.max(60.)).show(ui,|ui|{
             if area==Area::Projects{
-                if let Some(a)=tree_row(ui,Target::project(GLOBAL),"公共配置",0,false,false,selected.id==GLOBAL,self.load_failed){action=Some(a);}
+                if let Some(a)=tree_row(ui,Target::project(GLOBAL),"公共配置",0,false,false,selected.id==GLOBAL,self.load_failed,self.clipboard.is_some(),None){action=Some(a);}
             }
             while let Some((n,depth))=stack.pop(){
                 let has_children=children.get(&Some(n.id)).is_some_and(|v|!v.is_empty());
                 let open=expanded.contains(&n.id);let target=Target{area,id:n.id};
-                if let Some(a)=tree_row(ui,target,&n.name,depth,has_children,open,selected==target,self.load_failed){action=Some(a);}
+                if let Some(a)=tree_row(ui,target,&n.name,depth,has_children,open,selected==target,self.load_failed,self.clipboard.is_some(),n.parent){action=Some(a);}
                 if open{if let Some(v)=children.get(&Some(n.id)){stack.extend(v.iter().rev().map(|n|(*n,depth+1)));}}
             }
         });
         action
     }
     fn project_tree_ui(&mut self,ui:&mut egui::Ui,max_height:f32)->Option<ProjectExcerpt>{
-        let mut create=false;
+        let mut create=false;let mut paste_root=false;
         ui.horizontal(|ui|{
             ui.label(RichText::new("项目").font(heading(15.)).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                 create=ui.add_enabled(!self.load_failed,quiet_button("＋")).on_hover_text("新建项目").clicked();
+                if self.clipboard.is_some(){paste_root=ui.add_enabled(!self.load_failed,quiet_button("粘贴")).on_hover_text("粘贴为顶级项目").clicked();}
             });
         });
         ui.separator();
         if create{self.new_project();}
-        let action=self.draw_tree(ui,Area::Projects,max_height-40.);
+        if paste_root{self.paste_node(None);}
+        if !self.clipboard_notice.is_empty(){ui.label(RichText::new(&self.clipboard_notice).size(11.).color(MUTED));}
+        let action=self.draw_tree(ui,Area::Projects,max_height-60.);
         action.and_then(|a|self.tree_action(a))
     }
     fn details_ui(&mut self,ui:&mut egui::Ui,target:Target,max_height:f32){
@@ -526,7 +644,7 @@ impl ProjectPanel{
         if let Some(a)=property_table(ui,&self.db,target,&props,table_height,self.load_failed){self.prop_action(target,a);}
         if self.draft.as_ref().is_some_and(|d|d.target==target){self.draw_draft(ui,target);}
         ui.add_space(7.);
-        ui.label(RichText::new(if ProjectDb::is_global(target){"公共配置 · 所有项目默认继承"}else if target.area==Area::Projects{"当前节点 > 最近上级 > 公共配置"}else{"模板仅保存本地键值；克隆项目后独立编辑"}).size(12.).color(MUTED));
+        ui.label(RichText::new(if ProjectDb::is_global(target){"公共配置 · 所有项目默认继承"}else{"当前节点 > 最近上级 > 公共配置"}).size(12.).color(MUTED));
     }
     fn draw_draft(&mut self,ui:&mut egui::Ui,target:Target){
         let mut changed=false;let mut finish=false;let mut discard=false;
@@ -553,8 +671,8 @@ impl ProjectPanel{
             changed|=value.changed();
         });
         if changed{self.observe_draft();}
-        if discard{self.draft=None;if self.dirty{self.next_save=Some(Instant::now()+AUTO_SAVE_DELAY);}else{self.next_save=None;}self.error=None;}
-        else if finish&&self.flush(){self.draft=None;}
+        if discard{self.draft=None;if self.dirty{self.next_save=Some(Instant::now()+AUTO_SAVE_DELAY);}else{self.next_save=None;}self.error=None;if self.recovery_active{self.sync_recovery();}}
+        else if finish&&self.flush(){self.draft=None;if self.recovery_active{self.sync_recovery();}}
     }
     pub fn show(&mut self,ui:&mut egui::Ui)->Option<ProjectExcerpt>{
         let mut attached=None;
@@ -576,74 +694,52 @@ impl ProjectPanel{
         // property TextEdit, another module, or settings dialog.
         let t=self.selected(Area::Projects);
         let focus=ui.ctx().memory(|m|m.focused());
-        if attached.is_none()&&self.dialog.is_none()&&focus==Some(row_id(t)){
-            let hit=ui.input_mut(|i|{
-                let mut hit=false;
-                i.events.retain(|ev|{
-                    if let egui::Event::Key{key:egui::Key::Q,pressed:true,repeat,modifiers,..}=ev{
-                        if modifiers.matches_exact(egui::Modifiers::CTRL){hit|=!*repeat;return false;}
-                    }true
-                });hit
-            });
-            if hit&&self.flush(){attached=excerpt(&self.db,t.id);}
-        }
-        self.show_dialog(ui.ctx(),false);
+        // egui-winit returns early on clipboard shortcut presses. Ctrl+V
+        // with an empty OS clipboard emits no Paste event, but releases still
+        // arrive as Key events. Use that release as fallback, and suppress it
+        // if the corresponding press/Paste was already handled.
+        let focused=attached.is_none()&&self.dialog.is_none()&&focus==Some(row_id(t));
+        let mut seen=self.paste_press_seen;
+        let (attach,copy,paste)=ui.input_mut(|i|{
+            let mut attach=false;let mut copy=false;let mut paste=false;
+            i.events.retain(|ev|{
+                if let egui::Event::Key{key:egui::Key::V,pressed:false,modifiers,..}=ev{
+                    if focused&&modifiers.matches_exact(egui::Modifiers::CTRL)&&!seen{paste=true;}
+                    seen=false;
+                    return !focused;
+                }
+                if !focused{return true;}
+                if let egui::Event::Key{key,pressed:true,repeat,modifiers,..}=ev{
+                    if modifiers.matches_exact(egui::Modifiers::CTRL){
+                        match key{
+                            egui::Key::Q=>{attach|=!*repeat;return false;}
+                            egui::Key::C=>{copy|=!*repeat;return false;}
+                            egui::Key::V=>{paste|=!*repeat;seen=true;return false;}
+                            _=>{}
+                        }
+                    }
+                }
+                match ev{egui::Event::Copy=>{copy=true;false},egui::Event::Paste(_)=>{paste=true;seen=true;false},_=>true}
+            });(attach,copy,paste)
+        });
+        self.paste_press_seen=seen;
+        if attach&&self.flush(){attached=excerpt(&self.db,t.id);}
+        if copy{self.copy_node(t);}
+        if paste{self.paste_node((t.id!=GLOBAL).then_some(t.id));}
+        self.show_dialog(ui.ctx());
         attached
     }
-    pub fn show_settings(&mut self,ui:&mut egui::Ui){
-        ui.label(RichText::new("项目模板").font(heading(15.)).color(TEXT));
-        ui.label(RichText::new("自定义模板在此维护。新建项目时可复制结构及各节点本地键值。复制后互相独立；项目仍继承公共配置。").size(12.).color(MUTED));
-        ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(!self.load_failed,action_button("＋ 新建模板")).clicked(){self.begin_dialog(Dialog::CreateTemplate{name:String::new(),source:None,from_project:false});}
-            if ui.add_enabled(!self.load_failed&&!self.db.projects.is_empty(),egui::Button::new("从项目创建模板")).clicked(){self.begin_dialog(Dialog::CreateTemplate{name:String::new(),source:self.db.projects.iter().find(|n|n.parent.is_none()).map(|n|n.id),from_project:true});}
-        });
-        let previous=self.template_selected.filter(|id|self.db.templates.iter().any(|t|t.id==*id)).or_else(||self.db.templates.first().map(|t|t.id));
-        self.template_selected=previous;let mut chosen=previous;
-        ui.horizontal_wrapped(|ui|{
-            egui::ComboBox::from_id_salt("project-template-picker").width(205.).selected_text(previous.map(|id|self.db.template_title(id)).unwrap_or("暂无模板")).show_ui(ui,|ui|{
-                for t in &self.db.templates{ui.selectable_value(&mut chosen,Some(t.id),self.db.template_title(t.id));}
-            });
-            if let Some(id)=previous{
-                if ui.add_enabled(!self.load_failed,quiet_button("重命名模板")).clicked(){self.begin_dialog(Dialog::Rename{target:Target{area:Area::Template(id),id},name:self.db.template_title(id).to_owned()});}
-                if ui.add_enabled(!self.load_failed,quiet_button("删除模板")).clicked(){self.begin_dialog(Dialog::DeleteTemplate{id});}
-            }
-        });
-        if chosen!=previous&&self.flush(){self.template_selected=chosen;self.template_node=chosen;if let Some(id)=chosen{self.template_expanded.insert(id);}self.draft=None;}
-        if let Some(id)=self.template_selected{
-            if self.template_node.is_none(){self.template_node=Some(id);self.template_expanded.insert(id);}
-            ui.separator();
-            if ui.add_enabled(!self.load_failed,quiet_button("＋ 新建子节点")).clicked(){let parent=self.selected(Area::Template(id));self.begin_dialog(Dialog::AddNode{parent,name:String::new()});}
-            if let Some(a)=self.draw_tree(ui,Area::Template(id),145.){self.tree_action(a);}
-            ui.separator();
-            let target=self.selected(Area::Template(id));self.details_ui(ui,target,450.);
-        }else{self.status(ui);}
-        self.show_dialog(ui.ctx(),true);
-    }
-    fn show_dialog(&mut self,ctx:&Context,settings:bool){
+    fn show_dialog(&mut self,ctx:&Context){
         let Some(mut dialog)=self.dialog.take()else{return;};
-        if dialog.settings()!=settings{self.dialog=Some(dialog);return;}
         let title=match &dialog{
-            Dialog::CreateProject{..}=>"新建项目",Dialog::AddNode{..}=>"新建子节点",Dialog::Rename{..}=>"重命名节点",
-            Dialog::Delete{..}=>"删除节点",Dialog::CreateTemplate{..}=>"新建模板",Dialog::DeleteTemplate{..}=>"删除模板",
+            Dialog::CreateProject{..}=>"新建项目",Dialog::AddNode{..}=>"新建子节点",Dialog::Rename{..}=>"重命名节点",Dialog::Delete{..}=>"删除节点",
         };
         let mut open=true;let mut cancel=false;let mut submit=false;
-        egui::Window::new(title).id(egui::Id::new(("project-dialog",settings))).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).default_width(400.).show(ctx,|ui|{
+        egui::Window::new(title).id(egui::Id::new("project-dialog")).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).default_width(400.).show(ctx,|ui|{
             ui.set_min_width(360.);
             match &mut dialog{
-                Dialog::CreateProject{name,template}=>{
+                Dialog::CreateProject{name}=>{
                     ui.label("项目名称");ui.add(TextEdit::singleline(name).desired_width(360.).hint_text("例如：订单服务"));
-                    ui.label("项目模板");
-                    egui::ComboBox::from_id_salt("create-project-template").width(360.).selected_text(template.map(|id|self.db.template_title(id)).unwrap_or("空白项目")).show_ui(ui,|ui|{
-                        ui.selectable_value(template,None,"空白项目");
-                        for t in &self.db.templates{ui.selectable_value(template,Some(t.id),self.db.template_title(t.id));}
-                    });
-                    if let Some(id)=*template{
-                        ui.add_space(5.);ui.label(RichText::new("模板结构预览").font(heading(13.)));
-                        Frame::new().fill(BG).stroke(Stroke::new(1_f32,LINE)).corner_radius(5).inner_margin(egui::Margin::same(8)).show(ui,|ui|{
-                            preview_tree(ui,&self.db,Target{area:Area::Template(id),id});
-                        });
-                    }else{ui.label(RichText::new("创建空白根节点。").size(12.).color(MUTED));}
-                    ui.label(RichText::new("复制后独立编辑，公共配置仍然继承。").size(12.).color(MUTED));
                 }
                 Dialog::AddNode{parent,name}=>{
                     ui.label(RichText::new(format!("上级：{}",self.db.path(*parent))).size(12.).color(MUTED));
@@ -653,66 +749,39 @@ impl ProjectPanel{
                 Dialog::Delete{target}=>{
                     ui.label(format!("永久删除「{}」？",self.db.path(*target)));ui.label(RichText::new(format!("将删除该节点及全部 {} 个节点（含子节点）和本地键值。",self.db.descendants(*target).len())).color(MUTED));
                 }
-                Dialog::CreateTemplate{name,source,from_project}=>{
-                    ui.label("模板名称");ui.add(TextEdit::singleline(name).desired_width(360.));
-                    if *from_project{
-                        ui.label("复制项目");
-                        egui::ComboBox::from_id_salt("template-source-project").width(360.).selected_text(source.map(|id|self.db.path(Target::project(id))).unwrap_or("请选择项目".into())).show_ui(ui,|ui|{
-                            for n in self.db.projects.iter().filter(|n|n.parent.is_none()){ui.selectable_value(source,Some(n.id),&n.name);}
-                        });
-                        if let Some(id)=*source{
-                            Frame::new().fill(BG).stroke(Stroke::new(1_f32,LINE)).corner_radius(5).inner_margin(egui::Margin::same(8)).show(ui,|ui|preview_tree(ui,&self.db,Target::project(id)));
-                        }
-                        ui.label(RichText::new("仅复制项目自己的键值及子节点；不复制公共配置。").size(12.).color(MUTED));
-                    }
-                }
-                Dialog::DeleteTemplate{id}=>{ui.label(format!("删除模板「{}」？已创建的项目不会受到影响。",self.db.template_title(*id)));}
             }
             if !self.dialog_error.is_empty(){ui.label(RichText::new(&self.dialog_error).color(RED));}
             ui.add_space(10.);ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                submit=ui.add(action_button(match &dialog{Dialog::CreateProject{..}=>"创建项目",Dialog::CreateTemplate{..}=>"创建模板",Dialog::Delete{..}|Dialog::DeleteTemplate{..}=>"确认删除",Dialog::Rename{..}=>"确定",Dialog::AddNode{..}=>"创建节点"})).clicked();
+                submit=ui.add(action_button(match &dialog{Dialog::CreateProject{..}=>"创建项目",Dialog::Delete{..}=>"确认删除",Dialog::Rename{..}=>"确定",Dialog::AddNode{..}=>"创建节点"})).clicked();
                 cancel=ui.button("取消").clicked();
             });
         });
         if submit&&!self.load_failed{
-            match self.apply_dialog(&dialog){Ok(())=>{self.dialog_error.clear();return;},Err(e)=>self.dialog_error=e}
+            // Keep dialog visible to the recovery lifecycle until submission succeeds.
+            self.dialog=Some(dialog.clone());
+            match self.apply_dialog(&dialog){
+                Ok(())=>{self.dialog=None;self.dialog_error.clear();if self.recovery_active{self.sync_recovery();}return;}
+                Err(e)=>self.dialog_error=e
+            }
         }
-        if open&&!cancel{self.dialog=Some(dialog);}else{self.dialog_error.clear();}
+        if open&&!cancel{self.dialog=Some(dialog);}else{self.dialog=None;self.dialog_error.clear();if self.recovery_active{self.sync_recovery();}}
     }
     fn apply_dialog(&mut self,dialog:&Dialog)->Result<(),String>{
         if !self.flush(){return Err("请先完成当前键值编辑。".into());}
-        let mut next=self.db.clone();let mut template_selection=None;let mut expanded=None;
+        let mut next=self.db.clone();
         match dialog{
-            Dialog::CreateProject{name,template}=>{next.create_project(name,*template)?;}
-            Dialog::AddNode{parent,name}=>{
-                let id=next.add(parent.area,Some(parent.id),name,BTreeMap::new())?;
-                if let Area::Template(tid)=parent.area{template_selection=Some((tid,id));expanded=Some(parent.id);}
-            }
+            Dialog::CreateProject{name}=>{next.create_project(name)?;}
+            Dialog::AddNode{parent,name}=>{next.add(parent.area,Some(parent.id),name,BTreeMap::new())?;}
             Dialog::Rename{target,name}=>{next.rename(*target,name)?;}
-            Dialog::Delete{target}=>{
-                let parent=next.node(*target).and_then(|n|n.parent);
-                let deletes=next.descendants(*target);
-                next.delete(*target)?;
-                if let Area::Template(tid)=target.area{
-                    if self.template_node.is_some_and(|id|deletes.contains(&id)){template_selection=Some((tid,parent.unwrap_or(tid)));}
-                }
-            }
-            Dialog::CreateTemplate{name,source,from_project}=>{
-                let source=if *from_project{Some(Target::project(source.ok_or("请选择复制的项目。")?))}else{None};
-                let id=next.create_template(name,source)?;template_selection=Some((id,id));expanded=Some(id);
-            }
-            Dialog::DeleteTemplate{id}=>{next.templates.retain(|t|t.id!=*id);}
+            Dialog::Delete{target}=>{next.delete(*target)?;}
         }
-        self.commit(next)?;self.draft=None;
-        if let Some((tid,id))=template_selection{self.template_selected=Some(tid);self.template_node=Some(id);}
-        if let Some(id)=expanded{self.template_expanded.insert(id);}
-        if matches!(dialog,Dialog::DeleteTemplate{..}){self.template_selected=self.db.templates.first().map(|t|t.id);self.template_node=self.template_selected;}
-        Ok(())
+        self.commit(next)?;self.draft=None;Ok(())
     }
+
 }
 
 fn row_id(t:Target)->egui::Id{egui::Id::new(("project-tree-row",t))}
-fn tree_row(ui:&mut egui::Ui,t:Target,title:&str,depth:usize,has_children:bool,open:bool,selected:bool,read_only:bool)->Option<TreeAction>{
+fn tree_row(ui:&mut egui::Ui,t:Target,title:&str,depth:usize,has_children:bool,open:bool,selected:bool,read_only:bool,has_clip:bool,parent:Option<u64>)->Option<TreeAction>{
     let width=ui.available_width().max(40.);let (r,_)=ui.allocate_exact_size(Vec2::new(width,31.),Sense::hover());
     let indent=(depth as f32*16.).min((width-78.).max(0.));
     let chevron=Rect::from_min_size(r.left_top()+Vec2::new(indent+2.,0.),Vec2::new(17.,31.));
@@ -740,10 +809,16 @@ fn tree_row(ui:&mut egui::Ui,t:Target,title:&str,depth:usize,has_children:bool,o
     else if response.clicked(){response.request_focus();action=Some(TreeAction::Select(t));}
     response.clone().context_menu(|ui|{
         if t.area==Area::Projects&&ui.add(egui::Button::new("添加到 AI").shortcut_text("Ctrl+Q")).clicked(){action=Some(TreeAction::Attach(t.id));ui.close_menu();}
+        ui.separator();
+        if ui.add_enabled(!read_only,egui::Button::new("复制节点").shortcut_text("Ctrl+C")).clicked(){action=Some(TreeAction::Copy(t));ui.close_menu();}
+        let is_global=ProjectDb::is_global(t);
+        if ui.add_enabled(!read_only&&has_clip,egui::Button::new(if is_global{"粘贴为顶级项目"}else{"粘贴为子节点"}).shortcut_text("Ctrl+V")).clicked(){action=Some(TreeAction::Paste((!is_global).then_some(t.id)));ui.close_menu();}
+        if !is_global&&ui.add_enabled(!read_only&&has_clip,egui::Button::new("粘贴为同级节点")).clicked(){action=Some(TreeAction::Paste(parent));ui.close_menu();}
+        ui.separator();
         if !ProjectDb::is_global(t){
             if ui.add_enabled(!read_only,egui::Button::new("新建子节点")).clicked(){action=Some(TreeAction::Add(t));ui.close_menu();}
             if ui.add_enabled(!read_only,egui::Button::new("重命名")).clicked(){action=Some(TreeAction::Rename(t));ui.close_menu();}
-            if !matches!(t.area,Area::Template(id) if id==t.id)&&ui.add_enabled(!read_only,egui::Button::new("删除节点")).clicked(){action=Some(TreeAction::Delete(t));ui.close_menu();}
+            if ui.add_enabled(!read_only,egui::Button::new("删除节点")).clicked(){action=Some(TreeAction::Delete(t));ui.close_menu();}
         }
     });
     response.on_hover_text(title);action
@@ -806,21 +881,6 @@ fn property_table(ui:&mut egui::Ui,db:&ProjectDb,t:Target,props:&[Effective],max
         });
     });action
 }
-fn preview_tree(ui:&mut egui::Ui,db:&ProjectDb,target:Target){
-    let nodes=db.descendants(target);
-    let shown=nodes.len().min(500);
-    let root_depth=db.depth(target);
-    egui::ScrollArea::vertical().id_salt("project-template-preview").max_height(230.).show(ui,|ui|{
-        for id in nodes.into_iter().take(shown){
-            let t=Target{area:target.area,id};let indent=(db.depth(t).saturating_sub(root_depth)*15).min(150) as f32;
-            ui.horizontal(|ui|{
-                ui.add_space(indent);ui.label(RichText::new(db.title(t)).color(TEXT));
-                if let Some(props)=db.props(t){if !props.is_empty(){ui.label(RichText::new(format!("{} 个键",props.len())).color(MUTED).size(11.));}}
-            });
-        }
-        if shown==500{ui.label(RichText::new("仅预览前 500 个节点；复制完整结构。").size(11.).color(MUTED));}
-    });
-}
 
 #[cfg(test)]
 mod tests{
@@ -847,26 +907,43 @@ mod tests{
         assert_eq!(db.path(t),"短信平台 / 测试环境 / 子系统");
     }
     #[test]
-    fn nested_template_clone_independent_and_global_not_copied(){
+    fn subtree_copy_paste_independent_and_inherits_destination(){
         let mut db=ProjectDb::default();db.global=props(&[("公共键","默认值")]);
-        let p=db.add(Area::Projects,None,"原始项目",props(&[("root","r")])).unwrap();
+        let p=db.add(Area::Projects,None,"源项目",props(&[("source-only","源")])).unwrap();
         let c=db.add(Area::Projects,Some(p),"一级",props(&[("child","c")])).unwrap();
         let leaf=db.add(Area::Projects,Some(c),"二级",props(&[("leaf","l")])).unwrap();
-        let tid=db.create_template("开发模板",Some(Target::project(p))).unwrap();
-        let root=Target{area:Area::Template(tid),id:tid};
-        assert_eq!(db.descendants(root).len(),3);
-        assert!(db.effective(root,true).iter().all(|p|p.key!="公共键"));
-        let clone=db.create_project("复制项目",Some(tid)).unwrap();
-        let clone_nodes=db.descendants(Target::project(clone));
-        assert_eq!(clone_nodes.len(),3);assert!(clone_nodes.iter().all(|id|*id!=p&&*id!=c&&*id!=leaf));
-        let cloned_leaf=Target::project(clone_nodes[2]);assert_eq!(key(&db,cloned_leaf,"公共键").value,"默认值");assert_eq!(db.path(cloned_leaf),"复制项目 / 一级 / 二级");
+        let dest=db.add(Area::Projects,None,"目标项目",props(&[("dest-only","目标")])).unwrap();
+        let clip=db.copy_subtree(Target::project(c)).unwrap();
+        let clone=db.paste_subtree(&clip,Some(dest)).unwrap();
+        let cloned=db.descendants(Target::project(clone));
+        assert_eq!(cloned.len(),2);assert!(cloned.iter().all(|id|*id!=c&&*id!=leaf));
+        let cloned_leaf=Target::project(cloned[1]);assert_eq!(db.path(cloned_leaf),"目标项目 / 一级 / 二级");
+        assert_eq!(key(&db,cloned_leaf,"公共键").value,"默认值");assert_eq!(key(&db,cloned_leaf,"dest-only").value,"目标");
+        assert!(db.effective(cloned_leaf,true).iter().all(|e|e.key!="source-only"));
         db.props_mut(Target::project(leaf)).unwrap().insert("leaf".into(),"modified".into());
-        db.props_mut(root).unwrap().insert("root".into(),"template-only".into());
         db.props_mut(cloned_leaf).unwrap().insert("leaf".into(),"clone-only".into());
-        assert_eq!(key(&db,cloned_leaf,"root").value,"r");assert_eq!(key(&db,Target::project(leaf),"leaf").value,"modified");
-        db.templates.clear();assert_eq!(key(&db,cloned_leaf,"leaf").value,"clone-only");
-        db.global.insert("公共键".into(),"新全局值".into());assert_eq!(key(&db,cloned_leaf,"公共键").value,"新全局值");
+        assert_eq!(key(&db,Target::project(leaf),"leaf").value,"modified");
+        let again=db.paste_subtree(&clip,Some(dest)).unwrap();assert_ne!(again,clone);assert_ne!(db.title(Target::project(again)),"一级");
+        assert_eq!(key(&db,Target::project(db.descendants(Target::project(again))[1]),"leaf").value,"l");
+        let into_source=db.paste_subtree(&clip,Some(leaf)).unwrap();assert_eq!(db.descendants(Target::project(into_source)).len(),2);
+        let root=db.paste_subtree(&clip,None).unwrap();assert_eq!(db.node(Target::project(root)).unwrap().parent,None);
+        let global_clip=db.copy_subtree(Target::project(GLOBAL)).unwrap();assert_eq!(global_clip.nodes.len(),1);
+        let global_copy=db.paste_subtree(&global_clip,Some(dest)).unwrap();
+        db.global.insert("公共键".into(),"新全局值".into());
+        assert_eq!(key(&db,Target::project(global_copy),"公共键").value,"默认值");assert_eq!(key(&db,cloned_leaf,"公共键").value,"新全局值");
         db.validate().unwrap();
+    }
+    #[test]
+    fn legacy_templates_retained_through_project_edits(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("projects.json");
+        let mut db=ProjectDb::default();let tid=db.alloc().unwrap();let child=db.alloc().unwrap();
+        db.templates.push(Template{id:tid,nodes:vec![Node{id:tid,parent:None,name:"旧模板".into(),properties:props(&[("配置","保留")])},Node{id:child,parent:Some(tid),name:"子节点".into(),properties:props(&[("键","值")])}]});
+        db.save(&path).unwrap();let legacy=db.templates.clone();
+        let mut panel=ProjectPanel::load(dir.path().to_path_buf());
+        let p=panel.agent_write(None,None,Some("新项目".into()),None).unwrap()["id"].as_u64().unwrap();assert!(p>child);
+        panel.copy_node(Target::project(p));panel.paste_node(None);
+        assert_eq!(ProjectDb::load(&path).unwrap().templates,legacy);
+        assert_eq!(panel.agent_list("").unwrap()["total"],3);
     }
     #[test]
     fn atomic_autosave_delete_and_invalid_file_protection(){
@@ -936,10 +1013,9 @@ mod tests{
         assert!(attached.is_none());
     }
     #[test]
-    fn template_settings_and_project_view_render_at_narrow_width(){
+    fn project_view_renders_at_narrow_width_and_has_no_template_controls(){
         let dir=tempfile::tempdir().unwrap();let mut panel=ProjectPanel::load(dir.path().to_path_buf());
-        let p=panel.agent_write(None,None,Some("项目".into()),Some(props(&[("url","example.local")]))).unwrap()["id"].as_u64().unwrap();
-        panel.apply_dialog(&Dialog::CreateTemplate{name:"模板".into(),source:Some(p),from_project:true}).unwrap();
+        panel.agent_write(None,None,Some("项目".into()),Some(props(&[("url","example.local")]))).unwrap();
         let ctx=Context::default();crate::configure(&ctx);
         for size in [Vec2::new(310.,600.),Vec2::new(900.,650.)]{
             let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()},|ctx|{
@@ -947,24 +1023,77 @@ mod tests{
             });
             assert!(!ctx.tessellate(out.shapes,out.pixels_per_point).is_empty());
         }
-        let out=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(600.,700.))),..Default::default()},|ctx|{
-            egui::CentralPanel::default().show(ctx,|ui|panel.show_settings(ui));
+        panel.new_project();assert!(panel.dialog.is_some());
+        let draw_dialog=|panel:&mut ProjectPanel|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,Vec2::new(900.,650.))),..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|panel.show(ui));
         });
-        assert!(out.shapes.iter().any(|s|find(&s.shape,"项目模板").is_some()));
+        draw_dialog(&mut panel);let out=draw_dialog(&mut panel);
+        assert!(out.shapes.iter().any(|s|find(&s.shape,"项目名称").is_some()));
+        assert!(!out.shapes.iter().any(|s|find(&s.shape,"项目模板").is_some()));
     }
     #[test]
-    fn closing_settings_clears_unsubmitted_template_dialog_but_retains_failed_edits(){
+    fn forced_update_preserves_invalid_draft_and_dialog_cancels_delete(){
         let dir=tempfile::tempdir().unwrap();let mut panel=ProjectPanel::load(dir.path().to_path_buf());
-        panel.begin_dialog(Dialog::CreateTemplate{name:"草稿模板".into(),source:None,from_project:false});
-        assert!(!panel.can_restart());assert!(panel.leave_settings());assert!(panel.dialog.is_none());assert!(panel.db.templates.is_empty());
-        panel.apply_dialog(&Dialog::CreateTemplate{name:"模板".into(),source:None,from_project:false}).unwrap();
-        let id=panel.template_selected.unwrap();let t=Target{area:Area::Template(id),id};
-        panel.prop_action(t,PropAction::Add);panel.draft.as_mut().unwrap().value="未保存".into();panel.observe_draft();
-        assert!(!panel.leave_settings());assert!(panel.draft.is_some());
-        panel.draft.as_mut().unwrap().key="说明".into();assert!(panel.leave_settings());assert!(panel.draft.is_none());
-        assert_eq!(ProjectDb::load(&panel.path).unwrap().props(t).unwrap()["说明"],"未保存");
+        let p=panel.agent_write(None,None,Some("P".into()),Some(props(&[("existing","saved")]))).unwrap()["id"].as_u64().unwrap();
+        let t=Target::project(p);panel.prop_action(t,PropAction::Add);panel.draft.as_mut().unwrap().value="未保存键值".into();panel.observe_draft();
+        assert!(!panel.flush());assert!(panel.prepare_update_restart());assert!(Recovery::path(&panel.path).exists());
+        let mut loaded=ProjectPanel::load(dir.path().to_path_buf());assert!(loaded.has_pending_recovery());assert_eq!(loaded.draft.as_ref().unwrap().value,"未保存键值");
+        loaded.draft.as_mut().unwrap().key="restored".into();
+        assert!(loaded.flush());assert!(!Recovery::path(&loaded.path).exists());
+        assert_eq!(ProjectDb::load(&loaded.path).unwrap().props(t).unwrap()["restored"],"未保存键值");
+        loaded.draft=None;loaded.begin_dialog(Dialog::Rename{target:t,name:"尚未提交".into()});assert!(loaded.prepare_update_restart());
+        let mut reopened=ProjectPanel::load(dir.path().to_path_buf());
+        assert!(matches!(&reopened.dialog,Some(Dialog::Rename{name,..}) if name=="尚未提交"));
+        assert_eq!(reopened.db.title(t),"P");
+        reopened.dialog=Some(Dialog::Delete{target:t});assert!(reopened.prepare_update_restart());assert!(reopened.dialog.is_none());
+        let again=ProjectPanel::load(dir.path().to_path_buf());assert!(again.dialog.is_none());assert!(again.db.exists(t));
     }
-
+    #[test]
+    fn canceled_restart_clears_new_recovery_but_retains_editor(){
+        let dir=tempfile::tempdir().unwrap();let mut panel=ProjectPanel::load(dir.path().to_path_buf());
+        panel.new_project();if let Some(Dialog::CreateProject{name})=panel.dialog.as_mut(){*name="尚未提交".into();}
+        assert!(panel.prepare_update_restart());assert!(Recovery::path(&panel.path).exists());
+        assert!(panel.cancel_update_restart());assert!(!Recovery::path(&panel.path).exists());
+        assert!(matches!(&panel.dialog,Some(Dialog::CreateProject{name}) if name=="尚未提交"));
+        assert!(ProjectPanel::load(dir.path().to_path_buf()).dialog.is_none());
+    }
+    #[test]
+    fn keyboard_copy_paste_tree_only_and_menu_paste(){
+        let dir=tempfile::tempdir().unwrap();let mut panel=ProjectPanel::load(dir.path().to_path_buf());
+        let src=panel.agent_write(None,None,Some("源项目".into()),Some(props(&[("K","v")]))).unwrap()["id"].as_u64().unwrap();
+        let child=panel.agent_write(None,Some(src),Some("复制子节点".into()),None).unwrap()["id"].as_u64().unwrap();
+        let dest=panel.agent_write(None,None,Some("目标项目".into()),None).unwrap()["id"].as_u64().unwrap();
+        let ctx=Context::default();crate::configure(&ctx);let size=Vec2::new(900.,650.);
+        let frame=|panel:&mut ProjectPanel,events:Vec<egui::Event>,modifiers:egui::Modifiers|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),events,modifiers,..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|panel.show(ui));});
+        let none=egui::Modifiers::NONE;let ctrl=egui::Modifiers{ctrl:true,command:true,..Default::default()};
+        let click=|panel:&mut ProjectPanel,pos:egui::Pos2,button|{for pressed in [true,false]{frame(panel,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button,pressed,modifiers:none}],none);}};
+        frame(&mut panel,vec![],none);let out=frame(&mut panel,vec![],none);
+        click(&mut panel,label(&out,"源项目"),egui::PointerButton::Primary);
+        frame(&mut panel,vec![egui::Event::Key{key:egui::Key::C,physical_key:None,pressed:true,repeat:false,modifiers:ctrl},egui::Event::Copy],ctrl);
+        assert_eq!(panel.clipboard.as_ref().unwrap().nodes.len(),2);
+        let out=frame(&mut panel,vec![],none);click(&mut panel,label(&out,"目标项目"),egui::PointerButton::Primary);
+        frame(&mut panel,vec![egui::Event::Key{key:egui::Key::V,physical_key:None,pressed:true,repeat:false,modifiers:ctrl}],ctrl);
+        let pasted=panel.db.selected;assert_ne!(pasted,src);assert_eq!(panel.db.node(Target::project(pasted)).unwrap().parent,Some(dest));
+        assert_eq!(panel.db.descendants(Target::project(pasted)).len(),2);
+        assert!(panel.db.exists(Target::project(child)));
+        // Normal clipboard event + release must not paste twice; an empty
+        // system clipboard has only a Ctrl+V release in the winit integration.
+        frame(&mut panel,vec![egui::Event::Key{key:egui::Key::V,physical_key:None,pressed:false,repeat:false,modifiers:ctrl}],ctrl);
+        let out=frame(&mut panel,vec![],none);click(&mut panel,label(&out,"目标项目"),egui::PointerButton::Primary);
+        let count=panel.db.projects.len();
+        frame(&mut panel,vec![egui::Event::Key{key:egui::Key::V,physical_key:None,pressed:false,repeat:false,modifiers:ctrl}],ctrl);
+        assert_eq!(panel.db.projects.len(),count+2);
+        // Text input focus receives Ctrl+V normally; it must not clone any tree nodes.
+        let target=Target::project(pasted);panel.prop_action(target,PropAction::Edit("K".into(),"v".into()));
+        frame(&mut panel,vec![],none);let before=panel.db.projects.len();
+        frame(&mut panel,vec![egui::Event::Paste(" edited".into())],ctrl);assert_eq!(panel.db.projects.len(),before);
+        panel.draft=None;
+        let out=frame(&mut panel,vec![],none);
+        click(&mut panel,label(&out,"公共配置"),egui::PointerButton::Secondary);
+        let out=frame(&mut panel,vec![],none);
+        click(&mut panel,label(&out,"粘贴为顶级项目"),egui::PointerButton::Primary);
+        assert_eq!(panel.db.projects.len(),before+2);assert_eq!(panel.db.node(Target::project(panel.db.selected)).unwrap().parent,None);
+    }
     #[test]
     fn optional_project_snapshot(){
         use crate::{TodoApp,Module,NoteWorkspace,ChatPanel,RightWorkspace,Database,View,StatusFilter,Sort,updater};
@@ -983,7 +1112,7 @@ mod tests{
         project.db.add(Area::Projects,Some(root),"基础信息",BTreeMap::new()).unwrap();project.db.expanded.remove(&root);
         project.db.selected=test;
         let mut chat=ChatPanel::load(sandbox.path().to_path_buf());chat.add_project_context(excerpt(&project.db,test).unwrap());
-        let mut app=TodoApp{module:Module::Project,notes:NoteWorkspace::empty(sandbox.path().join("notes.json")),project,chat,right:RightWorkspace::default(),db:Database::default(),path:sandbox.path().join("tasks.json"),draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+        let mut app=TodoApp{module:Module::Project,notes:NoteWorkspace::empty(sandbox.path().join("notes.json")),project,chat,right:RightWorkspace::default(),db:Database::default(),path:sandbox.path().join("tasks.json"),draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default(),task_recovery_written:false};
         let size=Vec2::new(1450.,820.);let mut updates=vec![];let mut final_meshes=vec![];
         for i in 0..4{
             let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};

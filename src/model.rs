@@ -99,6 +99,24 @@ impl Database {
         Ok(id)
     }
 }
+/// Atomic local recovery file for editor drafts that cannot be committed yet.
+pub fn save_update_draft<T:Serialize>(path:&Path,value:&T)->Result<(),String>{
+    let parent=path.parent().ok_or("无效的草稿目录")?;
+    fs::create_dir_all(parent).map_err(|e|e.to_string())?;
+    let mut tmp=tempfile::NamedTempFile::new_in(parent).map_err(|e|e.to_string())?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(),value).map_err(|e|e.to_string())?;
+    tmp.flush().map_err(|e|e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e|e.to_string())?;
+    tmp.persist(path).map_err(|e|e.to_string())?;
+    Ok(())
+}
+/// Consume only successfully decoded recovery data; never remove a corrupt file.
+pub fn take_update_draft<T:serde::de::DeserializeOwned>(path:&Path)->Option<T>{
+    let data=fs::read(path).ok()?;
+    let draft=serde_json::from_slice(&data).ok()?;
+    let _=fs::remove_file(path);
+    Some(draft)
+}
 /// Hold this handle for the entire GUI lifetime, before loading the database.
 pub fn lock_instance(data_file:&Path)->Result<fs::File,String>{
     let parent=data_file.parent().ok_or("无效的存储目录")?;

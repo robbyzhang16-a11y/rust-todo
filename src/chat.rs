@@ -1,6 +1,6 @@
 //! AgentAI runtime stays off the GUI thread. Only the GUI owns and writes Todo/Note data.
 use super::{action_button,heading,quiet_button,BLUE,TEXT,MUTED,BG,LINE,RED,SELECT_ROW};
-use agentai::{Agent, AgentEvent, Conversation, ChatOptions};
+use agentai::{Agent, AgentEvent, Conversation, ChatOptions, Message, RunProgress};
 use agentai::genai::{Client,adapter::AdapterKind,resolver::{AuthData,Endpoint}};
 use agentai::tool::{Tool, ToolBox, ToolError, ToolResult, toolbox};
 use eframe::egui::{self,Align,Color32,Context,Frame,Layout,RichText,TextEdit,Stroke,Rect,Vec2,Align2,FontId,Sense};
@@ -51,6 +51,7 @@ impl ToolRequest {
     pub fn finish(self,result:Result<Value,String>){let _=self.reply.send(result);}
 }
 enum WorkerEvent {
+    Progress(RunProgress),
     Text(String),
     ToolStarted{call_id:String,name:String,args:String},
     ToolFinished{call_id:String,name:String,result:String,failed:bool},
@@ -135,7 +136,7 @@ impl Bridge {
 
 }
 
-#[derive(Clone)]
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
 struct Settings {base_url:String, model:String, api_key:String, system_prompt:String, full_access:bool,history_days:u32}
 impl Default for Settings {fn default()->Self{Self{base_url:"https://api.openai.com/v1".into(),model:String::new(),api_key:String::new(),system_prompt:default_system_prompt(),full_access:true,history_days:default_history_days()}}}
 #[derive(Serialize,Deserialize)]
@@ -174,10 +175,42 @@ impl Settings {
         // and other settings without requiring a model until they send a message.
         let mut validated=self.clone();if validated.model.trim().is_empty(){validated.model="_".into();}validated.endpoint()?;
         if !(1..=MAX_HISTORY_DAYS).contains(&self.history_days){return Err("会话保留天数超出范围".into());}
+        self.persist_draft(path)
+    }
+    // Recovery keeps even incomplete or invalid UI edits without applying them.
+    // Never bypass DPAPI for the API key, even in recovery files.
+    fn persist_draft(&self,path:&Path)->Result<(),String>{
         let protected_key=if self.api_key.is_empty(){vec![]}else{crypt(self.api_key.as_bytes(),true)?};
         atomic_json(path,&DiskSettings{base_url:self.base_url.clone(),model:self.model.clone(),protected_key,system_prompt:self.system_prompt.clone(),full_access:self.full_access,history_days:self.history_days})
     }
 }
+// The in-progress settings form can even contain credentials accidentally
+// pasted into a field other than API Key. On the Windows target encrypt the
+// complete recovery document, not merely the normal API Key field.
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+struct EncryptedSettingsRecovery{version:u32,protected:Vec<u8>}
+#[cfg(windows)]
+fn save_settings_recovery(draft:&Settings,path:&Path)->Result<(),String>{
+    let data=serde_json::to_vec(draft).map_err(|e|e.to_string())?;
+    let protected=crypt(&data,true)?;
+    atomic_json(path,&EncryptedSettingsRecovery{version:1,protected})
+}
+#[cfg(windows)]
+fn read_settings_recovery(path:&Path)->Result<Settings,String>{
+    let bytes=fs::read(path).map_err(|e|e.to_string())?;
+    let encrypted:EncryptedSettingsRecovery=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    if encrypted.version!=1{return Err("不支持的 AI 配置草稿版本".into());}
+    let decoded=crypt(&encrypted.protected,false)?;
+    serde_json::from_slice(&decoded).map_err(|e|e.to_string())
+}
+// Development/Linux fixtures may contain only keyless settings. The same
+// existing storage protection still rejects nonempty API keys without DPAPI.
+#[cfg(not(windows))]
+fn save_settings_recovery(draft:&Settings,path:&Path)->Result<(),String>{draft.persist_draft(path)}
+#[cfg(not(windows))]
+fn read_settings_recovery(path:&Path)->Result<Settings,String>{Settings::load(path)}
+
 #[cfg(windows)]
 fn crypt(bytes:&[u8],protect:bool)->Result<Vec<u8>,String>{
     use windows_sys::Win32::Security::Cryptography::{CryptProtectData,CryptUnprotectData,CRYPT_INTEGER_BLOB,CRYPTPROTECT_UI_FORBIDDEN};
@@ -215,9 +248,18 @@ struct ChatLog{conversation:Conversation,lines:Vec<ChatLine>,#[serde(default)] e
 #[derive(Clone,Serialize,Deserialize)]
 struct ChatSession{id:u64,last_activity:i64,log:ChatLog}
 #[derive(Serialize,Deserialize)]
-struct ChatHistory{version:u32,active_id:u64,next_id:u64,sessions:Vec<ChatSession>}
-#[derive(Default)]
+struct ChatHistory{version:u32,active_id:u64,next_id:u64,sessions:Vec<ChatSession>,#[serde(default)] drafts:HashMap<u64,SessionDraft>}
+#[derive(Clone,Default,Serialize,Deserialize)]
 struct SessionDraft{input:String,references:Vec<ChatReference>}
+impl SessionDraft{
+    fn has_content(&self)->bool{!self.input.is_empty()||!self.references.is_empty()}
+}
+const UPDATE_INTERRUPTED:&str="【自动更新：本次 AI 回复已中断。外部操作可能已完成，继续前请核实。】";
+const SETTINGS_RECOVERY_FILE:&str="ai-settings-draft.json";
+const CORRUPT_CHAT_RECOVERY_FILE:&str="ai-chat-draft-recovery.json";
+fn remove_if_present(path:&Path)->Result<(),String>{
+    match fs::remove_file(path){Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.to_string())}
+}
 fn session_title(log:&ChatLog)->String{
     if let Some(line)=log.lines.iter().find(|l|l.role=="user"){
         let text=line.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -229,10 +271,10 @@ fn session_title(log:&ChatLog)->String{
 fn session_date(last_activity:i64)->String{
     chrono::DateTime::from_timestamp(last_activity,0).map(|time|time.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string()).unwrap_or_default()
 }
-fn load_history(path:&Path)->Result<(ChatSession,Vec<ChatSession>,u64),String>{
+fn load_history(path:&Path)->Result<(ChatSession,Vec<ChatSession>,u64,HashMap<u64,SessionDraft>),String>{
     let bytes=match fs::read(path){
         Ok(b)=>b,
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok((ChatSession{id:1,last_activity:now_seconds(),log:ChatLog::default()},vec![],2)),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok((ChatSession{id:1,last_activity:now_seconds(),log:ChatLog::default()},vec![],2,HashMap::new())),
         Err(e)=>return Err(e.to_string()),
     };
     let value:Value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
@@ -240,26 +282,26 @@ fn load_history(path:&Path)->Result<(ChatSession,Vec<ChatSession>,u64),String>{
         let history:ChatHistory=serde_json::from_value(value).map_err(|e|e.to_string())?;
         if history.version!=1{return Err("不支持的会话文件版本".into());}
         let ids:HashSet<_>=history.sessions.iter().map(|s|s.id).collect();
-        if ids.len()!=history.sessions.len()||ids.contains(&0)||history.next_id<=ids.iter().copied().max().unwrap_or(0){return Err("会话文件内的 ID 无效".into());}
+        if ids.len()!=history.sessions.len()||ids.contains(&0)||history.next_id<=ids.iter().copied().max().unwrap_or(0)||history.drafts.keys().any(|id|!ids.contains(id)){return Err("会话文件内的 ID 无效".into());}
         let mut sessions=history.sessions;
         let i=sessions.iter().position(|s|s.id==history.active_id).ok_or("当前会话不存在")?;
         let active=sessions.remove(i);
-        Ok((active,sessions,history.next_id))
+        Ok((active,sessions,history.next_id,history.drafts))
     }else{
         // Older versions kept one ChatLog without timestamps. The file modification
         // time is the only available approximation; never erase it during migration.
         let log:ChatLog=serde_json::from_value(value).map_err(|e|e.to_string())?;
         let modified=fs::metadata(path).ok().and_then(|m|m.modified().ok()).map(|t|chrono::DateTime::<chrono::Utc>::from(t).timestamp()).unwrap_or_else(now_seconds);
-        Ok((ChatSession{id:1,last_activity:modified,log},vec![],2))
+        Ok((ChatSession{id:1,last_activity:modified,log},vec![],2,HashMap::new()))
     }
 }
 
 
 pub struct ChatPanel {
     pub visible:bool,
-    dir:PathBuf,settings:Settings,setting_draft:Option<Settings>,settings_error:Option<String>,settings_load_failed:bool,
-    log:ChatLog,log_error:bool,log_save_failed:bool,message:String,input:String,
-    rx:Option<mpsc::Receiver<WorkerEvent>>,cancel:Option<oneshot::Sender<()>>,
+    dir:PathBuf,settings:Settings,setting_draft:Option<Settings>,settings_error:Option<String>,settings_load_failed:bool,settings_recovery_failed:bool,update_settings_recovery_created:bool,
+    log:ChatLog,log_error:bool,log_save_failed:bool,persisted_drafts:bool,corrupt_draft_recovery_failed:bool,message:String,input:String,
+    rx:Option<mpsc::Receiver<WorkerEvent>>,cancel:Option<oneshot::Sender<()>>,run_progress:Option<RunProgress>,
     pending:VecDeque<ToolRequest>,ready:Vec<ToolRequest>,status:String,streaming:String,stopping:bool,
     active_id:u64,last_activity:i64,next_id:u64,sessions:Vec<ChatSession>,drafts:HashMap<u64,SessionDraft>,next_cleanup_at:i64,
     settings_request:bool,
@@ -270,13 +312,53 @@ pub struct ChatPanel {
 impl ChatPanel {
     pub fn load(dir:PathBuf)->Self{
         let (settings,settings_error)=match Settings::load(&dir.join("ai-settings.json")){Ok(s)=>(s,None),Err(e)=>(Settings::default(),Some(format!("AI 配置读取失败：{e}")))};
-        let (active,sessions,next_id,log_error)=match load_history(&dir.join("ai-chat.json")){
-            Ok((active,sessions,next_id))=>(active,sessions,next_id,false),
-            Err(_)=>(ChatSession{id:1,last_activity:now_seconds(),log:ChatLog::default()},vec![],2,true),
+        let (active,sessions,next_id,mut drafts,log_error)=match load_history(&dir.join("ai-chat.json")){
+            Ok((active,sessions,next_id,drafts))=>(active,sessions,next_id,drafts,false),
+            Err(_)=>(ChatSession{id:1,last_activity:now_seconds(),log:ChatLog::default()},vec![],2,HashMap::new(),true),
         };
-        let message=if log_error{"AI 会话读取失败，为保护原文件，本次不会覆盖。".into()}else{settings_error.clone().unwrap_or_default()};
+        let mut message=if log_error{"AI 会话读取失败，为保护原文件，本次不会覆盖。".into()}else{settings_error.clone().unwrap_or_default()};
         let settings_load_failed=settings_error.is_some();
-        let mut panel=Self{visible:true,dir,settings,setting_draft:None,settings_error,settings_load_failed,log:active.log,log_error,log_save_failed:false,message,input:String::new(),rx:None,cancel:None,pending:VecDeque::new(),ready:vec![],status:String::new(),streaming:String::new(),stopping:false,active_id:active.id,last_activity:active.last_activity,next_id,sessions,drafts:HashMap::new(),next_cleanup_at:0,settings_request:false,md_cache:CommonMarkCache::default(),input_ime:false,focus_input:false,references:vec![],expanded_tools:HashSet::new(),open_task:None};
+        let mut settings_recovery_failed=false;
+        let mut setting_draft=None;
+        let recovery_path=dir.join(SETTINGS_RECOVERY_FILE);
+        match fs::metadata(&recovery_path){
+            Ok(_)=>match read_settings_recovery(&recovery_path){
+                Ok(draft)=>setting_draft=Some(draft),
+                Err(_)=>{settings_recovery_failed=true;message.push_str(" 未完成的 AI 配置恢复失败，原文件已保留。");}
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(_)=>{settings_recovery_failed=true;message.push_str(" 未完成的 AI 配置恢复失败，原文件已保留。");}
+        }
+        let mut current=drafts.remove(&active.id).unwrap_or_default();
+        let persisted_drafts=current.has_content()||drafts.values().any(SessionDraft::has_content);
+        let mut corrupt_draft_recovery_failed=false;
+        // A pre-existing unreadable history is never replaced. Recover the
+        // otherwise-unsavable active composer from a separate local file.
+        let corrupt_recovery=dir.join(CORRUPT_CHAT_RECOVERY_FILE);
+        match fs::read(&corrupt_recovery){
+            Ok(bytes)=>match serde_json::from_slice::<SessionDraft>(&bytes){
+                Ok(draft) if !draft.has_content()=>{},
+                Ok(draft) if !current.has_content()=>{current=draft;}
+                Ok(draft)=>{
+                    // History may have been repaired since the last recovery.
+                    // Keep its current draft and recovered text/refs, without
+                    // overwriting either. The recovery file is removed only
+                    // after the combined history has actually been saved.
+                    if !draft.input.is_empty()&&!current.input.ends_with(&draft.input){
+                        if !current.input.is_empty(){current.input.push_str("\n\n");}
+                        current.input.push_str(&draft.input);
+                    }
+                    for reference in draft.references{if !current.references.contains(&reference){current.references.push(reference);}}
+                },
+                Err(_)=>{corrupt_draft_recovery_failed=true;message.push_str(" 未发送草稿恢复失败，原文件已保留。");}
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(_)=>{corrupt_draft_recovery_failed=true;message.push_str(" 未发送草稿恢复失败，原文件已保留。");}
+        }
+        let settings_request=setting_draft.is_some();
+        let persisted_drafts=persisted_drafts||current.has_content();
+        let focus_input=current.has_content();
+        let mut panel=Self{visible:true,dir,settings,setting_draft,settings_error,settings_load_failed,settings_recovery_failed,update_settings_recovery_created:false,log:active.log,log_error,log_save_failed:false,persisted_drafts,corrupt_draft_recovery_failed,message,input:current.input,rx:None,cancel:None,run_progress:None,pending:VecDeque::new(),ready:vec![],status:String::new(),streaming:String::new(),stopping:false,active_id:active.id,last_activity:active.last_activity,next_id,sessions,drafts,next_cleanup_at:0,settings_request,md_cache:CommonMarkCache::default(),input_ime:false,focus_input,references:current.references,expanded_tools:HashSet::new(),open_task:None};
         panel.cleanup_history(now_seconds());
         panel
     }
@@ -292,23 +374,72 @@ impl ChatPanel {
     }
     pub fn busy(&self)->bool{self.rx.is_some()}
     pub fn has_pending_approval(&self)->bool{!self.pending.is_empty()}
-    pub fn request_close(&mut self)->bool{if self.busy(){self.cancel_run();false}else{!self.log_save_failed||self.save_log()}}
+    pub fn request_close(&mut self)->bool{
+        if self.busy(){self.cancel_run();return false;}
+        if (self.log_save_failed||self.persisted_drafts||self.has_composer_drafts())&&!self.persist_chat_for_restart(){return false;}
+        self.persist_settings_recovery()
+    }
     pub fn can_restart(&self)->bool{!self.busy()&&!self.log_save_failed&&self.setting_draft.is_none()&&self.input.trim().is_empty()&&self.references.is_empty()&&self.drafts.values().all(|d|d.input.trim().is_empty()&&d.references.is_empty())}
     pub fn take_settings_request(&mut self)->bool{std::mem::take(&mut self.settings_request)}
     pub fn begin_settings(&mut self){if self.setting_draft.is_none(){self.setting_draft=Some(self.settings.clone());}}
-    pub fn close_settings(&mut self){self.setting_draft=None;}
+    pub fn close_settings(&mut self){
+        self.setting_draft=None;
+        // User explicitly left/saved the settings page. Discard only then.
+        self.update_settings_recovery_created=false;
+        if !self.settings_recovery_failed{
+            if let Err(e)=remove_if_present(&self.dir.join(SETTINGS_RECOVERY_FILE)){
+                self.message=format!("未完成的 AI 配置恢复记录清理失败：{e}");
+            }
+        }
+    }
+    fn has_composer_drafts(&self)->bool{!self.input.is_empty()||!self.references.is_empty()||self.drafts.values().any(SessionDraft::has_content)}
+    fn persist_settings_recovery(&mut self)->bool{
+        let path=self.dir.join(SETTINGS_RECOVERY_FILE);
+        let result=match self.setting_draft.as_ref().filter(|draft|*draft!=&self.settings){
+            Some(draft) if !self.settings_recovery_failed=>save_settings_recovery(draft,&path),
+            Some(_) =>Err("原 AI 配置恢复记录无法读取，未覆盖".into()),
+            None if !self.settings_recovery_failed=>remove_if_present(&path),
+            None=>Ok(()),
+        };
+        match result{Ok(())=>true,Err(e)=>{self.message=format!("AI 配置草稿保存失败：{e}");false}}
+    }
+    fn persist_chat_for_restart(&mut self)->bool{
+        if !self.log_error{return self.save_log();}
+        // The existing on-disk history could not be decoded. Keep it intact;
+        // writing an incomplete replacement would destroy the user's history.
+        if self.corrupt_draft_recovery_failed{return !self.has_composer_drafts();}
+        let draft=SessionDraft{input:self.input.clone(),references:self.references.clone()};
+        let path=self.dir.join(CORRUPT_CHAT_RECOVERY_FILE);
+        let result=if draft.has_content(){atomic_json(&path,&draft)}else{remove_if_present(&path)};
+        match result{Ok(())=>true,Err(e)=>{self.message=format!("AI 草稿保存失败：{e}");false}}
+    }
     fn save_log(&mut self)->bool{
         if self.log_error{return false;}
         // Use borrowed sessions to avoid cloning every past conversation on each save.
         #[derive(Serialize)]
         struct SessionRef<'a>{id:u64,last_activity:i64,log:&'a ChatLog}
         #[derive(Serialize)]
-        struct HistoryRef<'a>{version:u32,active_id:u64,next_id:u64,sessions:Vec<SessionRef<'a>>}
+        struct HistoryRef<'a>{version:u32,active_id:u64,next_id:u64,sessions:Vec<SessionRef<'a>>,drafts:std::collections::BTreeMap<u64,&'a SessionDraft>}
         let sessions=self.sessions.iter().map(|s|SessionRef{id:s.id,last_activity:s.last_activity,log:&s.log})
             .chain(std::iter::once(SessionRef{id:self.active_id,last_activity:self.last_activity,log:&self.log})).collect();
-        let history=HistoryRef{version:1,active_id:self.active_id,next_id:self.next_id,sessions};
+        let current=SessionDraft{input:self.input.clone(),references:self.references.clone()};
+        let mut drafts=self.drafts.iter().filter(|(_,d)|d.has_content()).map(|(id,d)|(*id,d)).collect::<std::collections::BTreeMap<_,_>>();
+        if current.has_content(){drafts.insert(self.active_id,&current);}
+        let persisted_drafts=!drafts.is_empty();
+        let history=HistoryRef{version:1,active_id:self.active_id,next_id:self.next_id,sessions,drafts};
         match atomic_json(&self.dir.join("ai-chat.json"),&history){
-            Ok(())=>{self.log_save_failed=false;if self.message.starts_with("会话保存失败："){self.message.clear();}true},
+            Ok(())=>{
+                self.log_save_failed=false;self.persisted_drafts=persisted_drafts;
+                if self.message.starts_with("会话保存失败："){self.message.clear();}
+                if !self.corrupt_draft_recovery_failed{
+                    // Only remove separate recovery after the combined data
+                    // has been durably committed to the regular history.
+                    if let Err(e)=remove_if_present(&self.dir.join(CORRUPT_CHAT_RECOVERY_FILE)){
+                        self.message=format!("AI 草稿恢复记录清理失败：{e}");
+                    }
+                }
+                true
+            },
             Err(e)=>{self.log_save_failed=true;self.message=format!("会话保存失败：{e}");false},
         }
     }
@@ -319,7 +450,7 @@ impl ChatPanel {
         if self.busy()||self.log_error||self.settings_load_failed{return;}
         let cutoff=now.saturating_sub(i64::from(self.settings.history_days)*86400);
         let before=self.sessions.len();
-        self.sessions.retain(|s|s.last_activity>=cutoff||self.drafts.get(&s.id).is_some_and(|d|!d.input.trim().is_empty()||!d.references.is_empty()));
+        self.sessions.retain(|s|s.last_activity>=cutoff||self.drafts.get(&s.id).is_some_and(SessionDraft::has_content));
         if self.sessions.len()!=before{self.save_log();}
     }
     fn switch_to(&mut self,id:u64){
@@ -368,7 +499,7 @@ impl ChatPanel {
         }
         let (tx,rx)=mpsc::channel();let (stop,stop_rx)=oneshot::channel();
         let bridge=Bridge{tx,ctx:ctx.clone(),extensions:Arc::new(tokio::sync::Mutex::new(super::extensions::ExtensionRuntime::load(&self.dir,self.settings.full_access)))};let settings=self.settings.clone();let history=self.log.conversation.clone();
-        self.rx=Some(rx);self.cancel=Some(stop);self.stopping=false;self.streaming.clear();self.status="正在连接模型…".into();self.message.clear();
+        self.rx=Some(rx);self.cancel=Some(stop);self.run_progress=None;self.stopping=false;self.streaming.clear();self.status="正在连接模型…".into();self.message.clear();
         std::thread::spawn(move||{
             match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build(){
                 Ok(rt)=>rt.block_on(async{
@@ -385,6 +516,99 @@ impl ChatPanel {
         self.stopping=true;self.status="正在停止…".into();
         for req in self.pending.drain(..).chain(self.ready.drain(..)){req.finish(Err("用户取消".into()));}
     }
+    /// Stop an in-progress AI run without waiting for network/tool completion,
+    /// preserve text/protocol progress and unsent session drafts, then atomically
+    /// save history and encrypted incomplete settings for the new process.
+    pub fn prepare_update_restart(&mut self)->bool{
+        if self.busy()||self.run_progress.is_some()||!self.streaming.is_empty()||!self.pending.is_empty()||!self.ready.is_empty(){
+            let before=self.log.conversation.messages.len();
+            self.cancel_run();
+            let mut completed=false;let mut done=false;
+            // The worker has already been asked to stop. Process what is
+            // available, never block on the network or unbounded producer.
+            for _ in 0..4096{
+                let event=match self.rx.as_ref().map(|rx|rx.try_recv()){
+                    Some(Ok(event))=>event,_=>break,
+                };
+                match event{
+                    WorkerEvent::Progress(progress)=>self.run_progress=Some(progress),
+                    WorkerEvent::Text(text)=>self.streaming.push_str(&text),
+                    WorkerEvent::ToolStarted{call_id,name,args}=>self.record_tool_start(call_id,name,args),
+                    WorkerEvent::ToolFinished{call_id,name,result,failed}=>self.record_tool_finish(call_id,name,result,failed),
+                    WorkerEvent::Request(req)=>req.finish(Err("自动更新取消本次操作".into())),
+                    WorkerEvent::Done(conversation,answer,error)=>{
+                        completed=error.is_none();done=true;
+                        self.finish_worker(conversation,answer,error);
+                        break;
+                    }
+                }
+            }
+            // No worker owns the saved files. Drop the old receive channel so
+            // pending/future tool requests can no longer reach the GUI.
+            self.rx=None;self.cancel=None;
+            for req in self.pending.drain(..).chain(self.ready.drain(..)){req.finish(Err("自动更新取消本次操作".into()));}
+            if !completed{
+                if !done{
+                    let mut visible=std::mem::take(&mut self.streaming);
+                    if let Some(progress)=self.run_progress.take(){
+                        let recovered=progress.new_messages().into_iter()
+                            .filter(|m|m.role==agentai::Role::Assistant).filter_map(|m|m.text()).collect::<Vec<_>>().join("");
+                        if recovered.len()>visible.len()&&recovered.starts_with(&visible){visible=recovered;}
+                        self.log.conversation.append_interrupted(&progress);
+                    }
+                    if !visible.is_empty(){self.log.lines.push(ChatLine{role:"assistant".into(),text:visible,references:vec![],trace:None});}
+                    self.mark_running_tools_interrupted();
+                }
+                // The initial network connection may be cancelled before a
+                // RunProgress exists. Recover the user prompt and visible text
+                // as text-only messages rather than fabricating tool calls.
+                if self.log.conversation.messages.len()==before{
+                    if let Some(line)=self.log.lines.iter().rev().find(|l|l.role=="user"){
+                        self.log.conversation.messages.push(Message::user(build_user_prompt(&line.text,&line.references)));
+                    }
+                    if self.log.lines.last().is_some_and(|l|l.role=="assistant"){
+                        self.log.conversation.messages.push(Message::assistant(self.log.lines.last().unwrap().text.clone()));
+                    }
+                }
+                self.log.lines.push(ChatLine{role:"assistant".into(),text:UPDATE_INTERRUPTED.into(),references:vec![],trace:None});
+                self.log.conversation.messages.push(Message::assistant(UPDATE_INTERRUPTED));
+                self.last_activity=now_seconds();
+            }
+            self.run_progress=None;self.stopping=false;self.status.clear();self.streaming.clear();
+        }
+        // Ensure both history and editor inputs survive, even if starting the
+        // helper fails and the user continues using this process.
+        let path=self.dir.join(SETTINGS_RECOVERY_FILE);
+        let absent=matches!(fs::metadata(&path),Err(ref e) if e.kind()==std::io::ErrorKind::NotFound);
+        let settings_saved=self.persist_settings_recovery();
+        if settings_saved&&absent&&path.is_file(){self.update_settings_recovery_created=true;}
+        let history_saved=self.persist_chat_for_restart();
+        history_saved&&settings_saved
+    }
+    /// The updater could not start. Only remove the recovery file newly created
+    /// by this attempt, never a pre-existing or unreadable user recovery file.
+    /// The editable settings draft remains in memory, as does all chat history.
+    pub fn cancel_update_restart(&mut self){
+        if std::mem::take(&mut self.update_settings_recovery_created)&&!self.settings_recovery_failed{
+            if let Err(e)=remove_if_present(&self.dir.join(SETTINGS_RECOVERY_FILE)){
+                self.message=format!("AI 配置草稿恢复记录清理失败：{e}");
+            }
+        }
+    }
+    fn mark_running_tools_interrupted(&mut self){
+        for line in self.log.lines.iter_mut().rev().take_while(|line|line.role!="user"){
+            if let Some(trace)=line.trace.as_mut(){if trace.state=="running"{
+                trace.state="cancelled".into();line.text=format!("{} · 已中断",tool_name(&trace.name));
+            }}
+        }
+    }
+    fn finish_worker(&mut self,conversation:Conversation,answer:Option<String>,error:Option<String>){
+        let text=if self.streaming.is_empty(){answer.unwrap_or_default()}else{std::mem::take(&mut self.streaming)};
+        if !text.is_empty(){self.log.lines.push(ChatLine{role:"assistant".into(),text,references:vec![],trace:None});self.last_activity=now_seconds();}
+        self.mark_running_tools_interrupted();
+        self.log.conversation=conversation;self.rx=None;self.cancel=None;self.run_progress=None;self.stopping=false;self.pending.clear();self.ready.clear();
+        self.status.clear();self.message=error.unwrap_or_default();
+    }
     pub fn take_ready(&mut self)->Vec<ToolRequest>{std::mem::take(&mut self.ready)}
     pub fn poll(&mut self){
         let now=now_seconds();if now>=self.next_cleanup_at{if !self.busy()&&self.log_save_failed{self.save_log();}self.cleanup_history(now);}
@@ -394,18 +618,13 @@ impl ChatPanel {
                 Some(Err(mpsc::TryRecvError::Disconnected))=>{self.rx=None;self.cancel=None;self.message="AI 连接已结束".into();break}
             };
             match event{
+                WorkerEvent::Progress(progress)=>self.run_progress=Some(progress),
                 WorkerEvent::Text(t)=>{self.streaming.push_str(&t);self.status="正在生成…".into();}
                 WorkerEvent::ToolStarted{call_id,name,args}=>self.record_tool_start(call_id,name,args),
                 WorkerEvent::ToolFinished{call_id,name,result,failed}=>self.record_tool_finish(call_id,name,result,failed),
                 WorkerEvent::Request(req)=>{if self.stopping{req.finish(Err("用户取消".into()));}else if req.op.requires_approval(self.settings.full_access){self.pending.push_back(req);self.status="等待确认操作".into();self.visible=true;}else{self.ready.push(req);}}
                 WorkerEvent::Done(conversation,answer,error)=>{
-                    let text=if self.streaming.is_empty(){answer.unwrap_or_default()}else{std::mem::take(&mut self.streaming)};
-                    if !text.is_empty(){self.log.lines.push(ChatLine{role:"assistant".into(),text,references:vec![],trace:None});self.last_activity=now_seconds();}
-                    for line in self.log.lines.iter_mut().rev().take_while(|l|l.role!="user"){
-                        if let Some(trace)=line.trace.as_mut(){if trace.state=="running"{trace.state="cancelled".into();line.text=format!("{} · 已中断",tool_name(&trace.name));}}
-                    }
-                    self.log.conversation=conversation;self.rx=None;self.cancel=None;self.stopping=false;self.pending.clear();self.ready.clear();
-                    self.status.clear();self.message=error.unwrap_or_default();self.save_log();break
+                    self.finish_worker(conversation,answer,error);self.save_log();break
                 }
             }
         }
@@ -928,6 +1147,7 @@ async fn run_agent(settings:Settings,mut history:Conversation,prompt:String,brid
     let start=agent.run_stream::<String>(prompt).with_conversation(&history);
     let result=tokio::select!{_= &mut stop=>{bridge.emit(WorkerEvent::Done(history,None,Some("已停止".into())));return}, r=start=>r};
     let mut stream=match result{Ok(s)=>s,Err(e)=>{bridge.emit(WorkerEvent::Done(history,None,Some(safe_error(e,&key))));return}};
+    bridge.emit(WorkerEvent::Progress(stream.progress()));
     let deadline=tokio::time::sleep(Duration::from_secs(600));tokio::pin!(deadline);
     loop{
         let event=tokio::select!{
@@ -1006,6 +1226,93 @@ mod tests{
         click(&mut panel,archived);assert_eq!(panel.active_id,old_id);assert_eq!(session_title(&panel.log),"第一会话");
     }
     #[test]
+    fn forced_update_cancels_active_worker_and_restores_all_session_drafts(){
+        let d=tempfile::tempdir().unwrap();let mut panel=ChatPanel::load(d.path().to_path_buf());
+        let inactive=panel.active_id;
+        let note=super::super::notes::NoteExcerpt{id:9,title:"历史笔记".into(),start_line:1,end_line:2,text:"原始内容".into()};
+        panel.input="历史会话未发送".into();panel.add_note_context(note.clone());
+        panel.new_session();let active=panel.active_id;
+        let project=super::super::project::ProjectExcerpt{id:7,title:"测试项目".into(),path:"父节点 / 测试项目".into(),text:"原始属性".into()};
+        panel.log=test_log("正在回答的问题");
+        panel.input="当前未发送草稿".into();panel.add_project_context(project.clone());
+        panel.sessions[0].last_activity=now_seconds()-90*86400;
+        let (tx,rx)=mpsc::channel();let (cancel,mut cancelled)=oneshot::channel();
+        panel.rx=Some(rx);panel.cancel=Some(cancel);panel.streaming="已经接收".into();
+        let (reply,mut rejected)=oneshot::channel();
+        tx.send(WorkerEvent::Text("的部分回复".into())).unwrap();
+        tx.send(WorkerEvent::ToolStarted{call_id:"test-run".into(),name:"write_note".into(),args:"{}".into()}).unwrap();
+        tx.send(WorkerEvent::Request(ToolRequest{op:ToolOp::WriteNote{id:None,title:Some("未批准".into()),body:None},reply})).unwrap();
+        assert!(panel.prepare_update_restart(),"must not wait for worker completion");
+        assert!(cancelled.try_recv().is_ok());assert!(rejected.try_recv().unwrap().is_err());
+        assert!(!panel.busy()&&!panel.stopping&&panel.pending.is_empty()&&panel.take_ready().is_empty());
+        assert!(tx.send(WorkerEvent::Text("迟到的数据".into())).is_err(),"detached worker cannot mutate the GUI");
+        assert!(panel.prepare_update_restart(),"idempotent retry after failed launch");
+        let mut restored=ChatPanel::load(d.path().to_path_buf());
+        assert_eq!(restored.active_id,active);assert_eq!(restored.input,"当前未发送草稿");
+        assert_eq!(restored.references,vec![ChatReference::Project(project)]);
+        assert!(restored.log.lines.iter().any(|line|line.text=="已经接收的部分回复"));
+        assert_eq!(restored.log.lines.iter().filter(|line|line.text==UPDATE_INTERRUPTED).count(),1);
+        assert!(restored.log.lines.iter().any(|line|line.trace.as_ref().is_some_and(|trace|trace.state=="cancelled")));
+        assert!(restored.log.conversation.messages.iter().any(|m|m.text().as_deref()==Some("正在回答的问题")));
+        assert!(restored.log.conversation.messages.iter().any(|m|m.text().as_deref()==Some(UPDATE_INTERRUPTED)));
+        restored.switch_to(inactive);
+        assert_eq!(restored.input,"历史会话未发送");
+        assert_eq!(restored.references,vec![ChatReference::Note(note)]);
+        assert!(!restored.busy(),"new runs remain possible after recovery");
+    }
+    #[test]
+    fn forced_update_keeps_already_completed_queued_worker_result(){
+        let d=tempfile::tempdir().unwrap();let mut panel=ChatPanel::load(d.path().to_path_buf());
+        panel.log=test_log("问题");
+        let (tx,rx)=mpsc::channel();panel.rx=Some(rx);
+        let history=Conversation::from(vec![Message::user("问题"),Message::assistant("完整回复")]);
+        tx.send(WorkerEvent::Done(history.clone(),Some("完整回复".into()),None)).unwrap();
+        assert!(panel.prepare_update_restart());
+        let restored=ChatPanel::load(d.path().to_path_buf());
+        assert_eq!(restored.log.conversation,history);
+        assert!(restored.log.lines.iter().any(|l|l.text=="完整回复"));
+        assert!(!restored.log.lines.iter().any(|l|l.text==UPDATE_INTERRUPTED));
+    }
+    #[test]
+    fn forced_update_recovers_incomplete_ai_settings_and_cancel_keeps_draft_in_memory(){
+        let d=tempfile::tempdir().unwrap();let mut panel=ChatPanel::load(d.path().to_path_buf());
+        panel.settings.model="saved-model".into();panel.settings.save(&d.path().join("ai-settings.json")).unwrap();
+        panel.begin_settings();let draft=panel.setting_draft.as_mut().unwrap();
+        draft.model="未完成模型".into();draft.base_url="尚未填写完整的 URL".into();draft.system_prompt="新提示语".into();
+        #[cfg(windows)]
+        {draft.api_key="fixture-secret-not-plaintext".into();draft.base_url="https://user:recovery-password@example.com".into();}
+        let expected=draft.clone();
+        assert!(panel.prepare_update_restart(),"invalid/incomplete fields preserved rather than committed");
+        let recovery=d.path().join(SETTINGS_RECOVERY_FILE);assert!(recovery.is_file());
+        #[cfg(windows)]
+        {
+            let raw=fs::read_to_string(&recovery).unwrap();
+            assert!(!raw.contains("fixture-secret-not-plaintext")&&!raw.contains("recovery-password"));
+        }
+        let mut restored=ChatPanel::load(d.path().to_path_buf());
+        assert_eq!(restored.settings.model,"saved-model");
+        assert!(restored.setting_draft.as_ref().is_some_and(|d|d==&expected));
+        assert!(restored.take_settings_request(),"recovered settings page should open");
+        drop(restored);
+        panel.cancel_update_restart();
+        assert!(!recovery.exists());assert!(panel.setting_draft.as_ref().is_some_and(|d|d==&expected));
+        // Pre-existing/corrupt recovery bytes are never removed by failed updates.
+        fs::write(&recovery,b"corrupted recovery").unwrap();
+        let mut corrupt=ChatPanel::load(d.path().to_path_buf());
+        assert!(corrupt.prepare_update_restart());
+        corrupt.cancel_update_restart();assert_eq!(fs::read(&recovery).unwrap(),b"corrupted recovery");
+    }
+    #[test]
+    fn forced_update_preserves_unreadable_history_and_composer_in_recovery(){
+        let d=tempfile::tempdir().unwrap();let path=d.path().join("ai-chat.json");
+        fs::write(&path,b"corrupt history").unwrap();
+        let mut panel=ChatPanel::load(d.path().to_path_buf());panel.input="待恢复的输入".into();
+        assert!(panel.log_error&&panel.prepare_update_restart());
+        assert_eq!(fs::read(&path).unwrap(),b"corrupt history");
+        let restored=ChatPanel::load(d.path().to_path_buf());
+        assert_eq!(restored.input,"待恢复的输入");assert!(restored.log_error);
+    }
+    #[test]
     fn history_retention_uses_message_activity_and_preserves_current_busy_and_drafts(){
         let d=tempfile::tempdir().unwrap();let now=now_seconds();
         let mut settings=Settings::default();settings.history_days=7;
@@ -1015,10 +1322,10 @@ mod tests{
             ChatSession{id:1,last_activity:now-90*86400,log:test_log("当前")},
             ChatSession{id:2,last_activity:now-8*86400,log:test_log("过期")},
             ChatSession{id:3,last_activity:now-2*86400,log:test_log("保留")},
-        ]}).unwrap();
+        ],drafts:HashMap::new()}).unwrap();
         let mut chat=ChatPanel::load(d.path().to_path_buf());
         assert_eq!(chat.active_id,1);assert_eq!(chat.sessions.len(),1);assert_eq!(chat.sessions[0].id,3);
-        let (active,rest,_)=load_history(&path).unwrap();assert_eq!(active.id,1);assert_eq!(rest.len(),1);
+        let (active,rest,_,_)=load_history(&path).unwrap();assert_eq!(active.id,1);assert_eq!(rest.len(),1);
         let (tx,rx)=mpsc::channel();chat.rx=Some(rx);
         chat.sessions[0].last_activity=now-90*86400;chat.cleanup_history(now);assert_eq!(chat.sessions.len(),1);
         chat.switch_to(3);assert_eq!(chat.active_id,1,"must not switch during a worker run");
@@ -1231,7 +1538,7 @@ mod tests{
         chat.record_tool_finish("create1".into(),"create_task".into(),json!({"id":1,"title":"接口联调","status":"待办","saved":true}).to_string(),false);
         chat.log.lines.push(ChatLine{role:"assistant".into(),text:"已创建「接口联调」任务。\n\n接口测试命令：\n\n```bash\ncurl -sS https://example.com/health \\\n  -H 'Content-Type: application/json'\n```".into(),references:vec![],trace:None});
         chat.references.push(ChatReference::Note(super::super::notes::NoteExcerpt{id,title:"接口联调记录".into(),start_line:5,end_line:7,text:"GET /api/v1/messages\nGET /health\nPOST /api/v1/tasks".into()}));
-        let mut app=TodoApp{module:Module::Note,notes,project:ProjectPanel::empty(sandbox.path().to_path_buf()),chat,right:Default::default(),db:Database::default(),path:sandbox.path().join("tasks.json"),draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+        let mut app=TodoApp{module:Module::Note,notes,project:ProjectPanel::empty(sandbox.path().to_path_buf()),chat,right:Default::default(),db:Database::default(),path:sandbox.path().join("tasks.json"),draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default(),task_recovery_written:false};
         let size=Vec2::new(1440.,860.);let mut updates=vec![];let mut final_meshes=vec![];
         for i in 0..4{
             let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
@@ -1309,14 +1616,15 @@ mod tests{
         let bridge=Bridge{tx,ctx:Context::default(),extensions:Default::default()};
         let settings=Settings{base_url:format!("http://{addr}/v1"),model:"mock-model".into(),api_key:"local-test".into(),system_prompt:"自定义测试系统提示语".into(),full_access:true,history_days:30};
         let runner=std::thread::spawn(move||tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(run_agent(settings,Conversation::default(),"会议任务".into(),bridge,stop_rx)));
-        let mut text=String::new();let mut called=false;
+        let mut text=String::new();let mut called=false;let mut progress_seen=false;
         loop {match rx.recv_timeout(Duration::from_secs(30)).expect("agent output"){
             WorkerEvent::Request(req)=>{assert!(matches!(&req.op,ToolOp::ListTasks{query} if query=="会议"));called=true;req.finish(Ok(json!({"total":0,"tasks":[]})));},
+            WorkerEvent::Progress(p)=>{assert!(p.new_messages().iter().any(|m|m.text().as_deref()==Some("会议任务")));progress_seen=true;},
             WorkerEvent::Text(t)=>text.push_str(&t),
             WorkerEvent::Done(c,r,error)=>{assert!(error.is_none(),"{error:?}");assert!(!c.messages.is_empty());assert!(r.unwrap_or_default().contains("0 项"));break},
             _=>{}
         }}
-        drop(stop);runner.join().unwrap();server.join().unwrap();assert!(called);assert!(text.contains("已找到0 项"));
+        drop(stop);runner.join().unwrap();server.join().unwrap();assert!(called&&progress_seen);assert!(text.contains("已找到0 项"));
     }
 
 }

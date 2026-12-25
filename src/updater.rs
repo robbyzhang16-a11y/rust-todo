@@ -60,9 +60,9 @@ fn verify_file(path:&Path,size:u64,expected:&str)->Result<(),String>{
 pub struct Ready { pub version:String, path:PathBuf, size:u64, sha256:String }
 pub enum Event { Downloading(String), Ready(Ready), Current, Error(String) }
 
-pub struct UpdateUi { receiver:Option<Receiver<Event>>, pending:Option<Ready>, pub status:String, pub busy:bool, pub error:bool }
+pub struct UpdateUi { receiver:Option<Receiver<Event>>, pending:Option<Ready>, pub status:String, pub busy:bool, pub error:bool, pub installing:bool }
 impl Default for UpdateUi {
-    fn default()->Self{Self{receiver:None,pending:None,status:"检查更新".into(),busy:false,error:false}}
+    fn default()->Self{Self{receiver:None,pending:None,status:"检查更新".into(),busy:false,error:false,installing:false}}
 }
 impl UpdateUi {
     pub fn start(&mut self,ctx:&eframe::egui::Context){
@@ -83,27 +83,41 @@ impl UpdateUi {
         }
         self.start(ctx);
     }
-    pub fn poll(&mut self,ctx:&eframe::egui::Context,can_restart:bool){
+    pub fn receive(&mut self,ctx:&eframe::egui::Context){
         if let Some(rx)=&self.receiver{
             let mut finished=false;
             loop{let event=match rx.try_recv(){Ok(e)=>e,Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{if !finished{self.status="更新服务已停止，点击重试".into();self.error=true;finished=true;}break}};match event{
                 Event::Downloading(v)=>self.status=format!("正在下载 v{v}…"),
-                Event::Ready(r)=>{self.status=format!("v{} 已下载，等待安全重启",r.version);self.pending=Some(r);finished=true;}
+                Event::Ready(r)=>{self.status=format!("v{} 下载完成，正在保存并重启",r.version);self.pending=Some(r);finished=true;}
                 Event::Current=>{self.status="已是最新版".into();finished=true;}
                 Event::Error(e)=>{self.status=format!("更新失败：{e}");self.error=true;finished=true;}
             }}
             if finished{self.receiver=None;self.busy=false;}
         }
-        if can_restart{
-            if let Some(r)=self.pending.take(){
-                self.status=format!("正在升级至 v{}…",r.version);self.busy=true;
-                match launch_helper(&r){
-                    Ok(())=>ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close),
-                    Err(e)=>{self.status=format!("更新失败：{e}");self.busy=false;self.error=true;let _=fs::remove_dir_all(r.path.parent().unwrap());}
-                }
-            }
-        }else if self.pending.is_some(){self.status="更新已下载，结束编辑后自动重启".into();}
         if self.busy||self.pending.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
+    }
+    pub fn has_pending(&self)->bool{self.pending.is_some()}
+    /// A verified package already exists. Preparation is synchronous and never
+    /// defers on editor focus or active sessions. A real persistence error is
+    /// the only reason preparation can fail; report it and leave the app open.
+    pub fn install_pending(&mut self,ctx:&eframe::egui::Context,prepared:Result<(),String>)->bool{
+        self.install_pending_with(ctx,prepared,launch_helper)
+    }
+    fn install_pending_with(&mut self,ctx:&eframe::egui::Context,prepared:Result<(),String>,launch:impl FnOnce(&Ready)->Result<(),String>)->bool{
+        let Some(r)=self.pending.take() else{return false};
+        self.status=format!("正在升级至 v{}…",r.version);self.busy=true;
+        match prepared.and_then(|_|launch(&r)){
+            Ok(())=>{
+                self.installing=true;
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                true
+            },
+            Err(e)=>{
+                self.status=format!("更新失败：{e}");self.busy=false;self.error=true;
+                if let Some(stage)=r.path.parent(){let _=fs::remove_dir_all(stage);}
+                false
+            }
+        }
     }
     pub fn can_check(&self)->bool{!self.busy&&self.pending.is_none()}
 }
@@ -267,15 +281,33 @@ mod tests{
         fs::write(&p,b"MZchanged").unwrap();assert!(verify_file(&p,bytes.len() as u64,&hash).is_err());
         fs::write(&p,b"not an exe").unwrap();let digest=file_sha256(&p).unwrap();assert!(verify_file(&p,10,&digest).is_err());
     }
-    #[test] fn pending_update_waits_until_editing_is_safe(){
+    #[test] fn pending_update_only_blocks_on_persistence_error(){
         let dir=tempfile::tempdir().unwrap();let installer=dir.path().join(INSTALLER);
         fs::write(&installer,b"MZfixture").unwrap();
         let mut ui=UpdateUi::default();
         ui.pending=Some(Ready{version:"99.0.0".into(),path:installer.clone(),size:9,sha256:"a".repeat(64)});
         let ctx=eframe::egui::Context::default();
-        ui.poll(&ctx,false);
-        assert!(ui.pending.is_some()&&!ui.can_check()&&installer.exists());
-        assert!(ui.status.contains("编辑"));
+        ui.receive(&ctx);
+        assert!(ui.has_pending());
+        assert!(!ui.install_pending(&ctx,Err("草稿保存失败".into())));
+        assert!(ui.error && ui.can_check() && !ui.installing);
+        assert!(ui.status.contains("草稿保存失败"));
+    }
+    #[test] fn verified_download_restarts_immediately_after_persistence(){
+        let dir=tempfile::tempdir().unwrap();let installer=dir.path().join(INSTALLER);
+        let mut ui=UpdateUi::default();let ctx=eframe::egui::Context::default();
+        let (tx,rx)=mpsc::channel();ui.receiver=Some(rx);ui.busy=true;
+        tx.send(Event::Ready(Ready{version:"99.0.0".into(),path:installer,size:9,sha256:"a".repeat(64)})).unwrap();
+        let mut launched=false;
+        let out=ctx.run(eframe::egui::RawInput::default(),|ctx|{
+            ui.receive(ctx);
+            assert!(ui.has_pending());
+            assert!(ui.install_pending_with(ctx,Ok(()),|asset|{
+                assert_eq!(asset.version,"99.0.0");launched=true;Ok(())
+            }));
+        });
+        assert!(launched&&ui.installing&&!ui.has_pending());
+        assert!(out.viewport_output.get(&eframe::egui::ViewportId::ROOT).unwrap().commands.iter().any(|c|matches!(c,eframe::egui::ViewportCommand::Close)));
     }
     #[cfg(windows)]
     #[test] fn live_public_release_download(){

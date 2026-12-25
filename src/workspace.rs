@@ -32,7 +32,7 @@ impl GeneralSettings {
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum RightTab{#[default] Ai,Bash}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-enum Category{#[default] General,Ai,Project}
+enum Category{#[default] General,Ai}
 #[derive(Default)]
 pub struct RightWorkspace{
     tab:RightTab,
@@ -47,12 +47,14 @@ pub struct RightWorkspace{
     expanded:bool,
     extensions:Option<ExtensionPanel>,
     ai_extensions:bool,
+    recovery_written:bool,
 }
 impl RightWorkspace{
     pub fn load(dir:&Path)->Self{
         let path=dir.join("settings.json");
         let (settings,error)=match GeneralSettings::load(&path){Ok(s)=>(s,String::new()),Err(e)=>(GeneralSettings::default(),e)};
-        Self{settings,config_path:path,error,detected:detect_bash().unwrap_or_default(),extensions:Some(ExtensionPanel::load(dir.to_path_buf())),..Self::default()}
+        let draft=crate::model::take_update_draft::<GeneralSettings>(&dir.join("general-update-draft.json"));
+        Self{settings,config_path:path,error,detected:detect_bash().unwrap_or_default(),extensions:Some(ExtensionPanel::load(dir.to_path_buf())),settings_visible:draft.is_some(),draft,..Self::default()}
     }
     pub fn open_ai(&mut self,chat:&mut ChatPanel){self.tab=RightTab::Ai;chat.visible=true;}
     pub fn run_selection(&mut self,command:String,chat:&mut ChatPanel,ctx:&Context){
@@ -66,7 +68,7 @@ impl RightWorkspace{
     }
     fn begin_settings(&mut self,chat:&mut ChatPanel,category:Category){
         if !self.settings_visible{
-            self.draft=Some(self.settings.clone());
+            if self.draft.is_none(){self.draft=Some(self.settings.clone());}
             chat.begin_settings();
         }
         self.category=category;
@@ -74,19 +76,32 @@ impl RightWorkspace{
         self.settings_visible=true;
     }
     pub fn open_settings(&mut self,chat:&mut ChatPanel){if !self.settings_visible{self.begin_settings(chat,Category::General);}}
-    fn close_settings(&mut self,chat:&mut ChatPanel){
+    pub fn close_settings(&mut self,chat:&mut ChatPanel){
         self.settings_visible=false;self.draft=None;chat.close_settings();
     }
     pub fn settings_is_open(&self)->bool{self.settings_visible}
-    pub fn can_restart(&self)->bool{!self.settings_visible&&!self.terminal.is_connected()}
+    pub fn prepare_update_restart(&mut self)->bool{
+        if let Some(draft)=self.draft.as_ref().filter(|d|**d!=self.settings){
+            let path=self.config_path.with_file_name("general-update-draft.json");
+            if let Err(error)=crate::model::save_update_draft(&path,draft){
+                self.error=format!("升级前保存设置草稿失败：{error}");return false;
+            }
+            self.recovery_written=true;
+        }
+        true
+    }
+    pub fn cancel_update_restart(&mut self){
+        if self.recovery_written{let _=fs::remove_file(self.config_path.with_file_name("general-update-draft.json"));self.recovery_written=false;}
+    }
+    pub fn stop_for_update(&mut self){self.terminal.stop_for_update();}
     pub fn is_expanded(&self)->bool{self.expanded}
     pub fn show(&mut self,ctx:&Context,chat:&mut ChatPanel){
         self.expanded=false;
-        if chat.take_settings_request()&&!self.settings_visible{self.begin_settings(chat,Category::Ai);}
+        if chat.take_settings_request(){self.begin_settings(chat,Category::Ai);}
         if !chat.visible{return;}
         let w=ctx.available_rect().width().max(1.);
         // Leave only the draggable seam at maximum width so the panel can be restored.
-        let max=(w-6.).max(1.);let min=max.min(300.);
+        let max=if self.settings_visible{(w-480.).max(1.)}else{(w-6.).max(1.)};let min=max.min(300.);
         let path=self.effective_bash();
         egui::SidePanel::right("right-workspace")
             .default_width((w*0.36).clamp(310.,470.).min(max))
@@ -111,19 +126,24 @@ impl RightWorkspace{
                 }
             });
     }
-    pub fn settings_dialog(&mut self,ctx:&Context,chat:&mut ChatPanel,project:&mut crate::project::ProjectPanel){
-        if chat.take_settings_request()&&!self.settings_visible{self.begin_settings(chat,Category::Ai);}
+    /// Settings occupy the same main content area as Todo / Note / Project.
+    pub fn settings_page(&mut self,ctx:&Context,chat:&mut ChatPanel){
         if !self.settings_visible{return;}
-        let mut open=true;let mut done=false;
-        egui::Window::new("设置").id(egui::Id::new("unified-settings")).open(&mut open).collapsible(false).resizable(true)
-            .default_width(560.).default_height(400.).show(ctx,|ui|{
+        let mut done=false;
+        egui::CentralPanel::default().frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(24,20))).show(ctx,|ui|{
                 ui.horizontal(|ui|{
-                    if chip(ui,"通用",88.,self.category==Category::General,30.).clicked()&&(self.category!=Category::Project||project.leave_settings()){self.category=Category::General;}
-                    if chip(ui,"AI",88.,self.category==Category::Ai,30.).clicked()&&(self.category!=Category::Project||project.leave_settings()){self.category=Category::Ai;}
-                    if chip(ui,"Project",88.,self.category==Category::Project,30.).clicked(){self.category=Category::Project;}
+                    ui.label(RichText::new("设置").font(heading(22.)).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                        if ui.add(quiet_button("返回")).clicked(){done=true;}
+                    });
                 });
-                ui.separator();ui.add_space(8.);
-                egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-150.).max(100.)).show(ui,|ui|match self.category{
+                ui.add_space(10.);
+                ui.horizontal(|ui|{
+                    if chip(ui,"通用",88.,self.category==Category::General,30.).clicked(){self.category=Category::General;}
+                    if chip(ui,"AI",88.,self.category==Category::Ai,30.).clicked(){self.category=Category::Ai;}
+                });
+                ui.separator();ui.add_space(12.);
+                egui::ScrollArea::vertical().id_salt("main-settings-scroll").show(ui,|ui|match self.category{
                     Category::General=>{
                         ui.label(RichText::new("Bash").font(heading(15.)).color(TEXT));
                         ui.label(RichText::new("可执行文件路径（留空时自动查找）").color(MUTED));
@@ -139,12 +159,12 @@ impl RightWorkspace{
                         if !self.error.is_empty(){ui.label(RichText::new(&self.error).color(RED));}
                         ui.add_space(12.);
                         ui.horizontal(|ui|{
-                            if ui.button("取消").clicked(){done=true;}
+                            if ui.button("取消").clicked(){*draft=self.settings.clone();}
                             if ui.add(action_button("保存设置")).clicked(){
                                 let mut next=draft.clone();
                                 next.bash_path=next.bash_path.trim().to_owned();
                                 match next.save(&self.config_path){
-                                    Ok(())=>{self.settings=next;self.error.clear();done=true;}
+                                    Ok(())=>{self.settings=next;*draft=self.settings.clone();self.error.clear();}
                                     Err(e)=>self.error=format!("保存失败：{e}"),
                                 }
                             }
@@ -159,12 +179,11 @@ impl RightWorkspace{
                         if self.ai_extensions{
                             if chat.busy(){ui.label(RichText::new("当前 AI 会话使用发送时的 Codex 配置；配置变化会在下次发送生效。").color(MUTED));}
                             ui.add_enabled_ui(!chat.busy(),|ui|{if let Some(extensions)=self.extensions.as_mut(){extensions.show(ui);}});
-                        }else{done=chat.settings_ui(ui);}
+                        }else{let _=chat.settings_ui(ui);}
                     }
-                    Category::Project=>project.show_settings(ui),
                 });
             });
-        if (done||!open)&&(self.category!=Category::Project||project.leave_settings()){self.close_settings(chat);}
+        if done{self.close_settings(chat);}
     }
 }
 
@@ -197,6 +216,30 @@ mod tests{
         let panel=egui::containers::panel::PanelState::load(&ctx,egui::Id::new("right-workspace")).expect("expanded panel");
         assert!(panel.rect.width()>1100.,"drag must expand panel width: {:?}",panel.rect);
         assert!(workspace.is_expanded());
+    }
+    #[test]fn settings_are_main_content_with_chat_visible(){
+        let d=tempfile::tempdir().unwrap();let mut chat=ChatPanel::load(d.path().to_path_buf());let mut workspace=RightWorkspace::load(d.path());
+        let ctx=Context::default();crate::configure(&ctx);
+        chat.visible=true;workspace.open_settings(&mut chat);
+        let input=||egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1127.,650.))),..Default::default()};
+        let _=ctx.run(input(),|ctx|{
+            egui::SidePanel::left("settings-test-nav").exact_width(132.).show(ctx,|ui|{ui.label("Todo");});
+            workspace.show(ctx,&mut chat);workspace.settings_page(ctx,&mut chat);
+        });
+        let out=ctx.run(input(),|ctx|{
+            egui::SidePanel::left("settings-test-nav").exact_width(132.).show(ctx,|ui|{ui.label("Todo");});
+            workspace.show(ctx,&mut chat);workspace.settings_page(ctx,&mut chat);
+        });
+        fn contains(s:&egui::Shape,t:&str)->bool{match s{egui::Shape::Text(v)=>v.galley.text()==t,egui::Shape::Vec(v)=>v.iter().any(|s|contains(s,t)),_=>false}}
+        for label in ["设置","通用","AI","Bash","AI Chat"]{assert!(out.shapes.iter().any(|s|contains(&s.shape,label)),"missing {label}");}
+        assert!(!out.shapes.iter().any(|s|contains(&s.shape,"Project")));
+        assert!(ctx.memory(|m|m.area_rect(egui::Id::new("unified-settings"))).is_none());
+        assert!(!workspace.is_expanded());assert!(workspace.settings_is_open());
+        workspace.draft.as_mut().unwrap().bash_path="unapplied-bash-path".into();
+        assert!(workspace.prepare_update_restart());
+        let reopened=RightWorkspace::load(d.path());
+        assert!(reopened.settings_is_open());assert_eq!(reopened.draft.unwrap().bash_path,"unapplied-bash-path");
+        assert!(reopened.settings.bash_path.is_empty(),"draft must not change saved config");
     }
     #[test]fn general_settings_roundtrip_and_default(){
         let d=tempfile::tempdir().unwrap();let p=d.path().join("settings.json");

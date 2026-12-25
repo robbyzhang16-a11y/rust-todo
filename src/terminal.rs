@@ -357,6 +357,19 @@ impl TerminalPanel{
             Err(e)=>{self.notice=e;false}
         }
     }
+    pub fn stop_for_update(&mut self){
+        self.refresh();
+        self.pending=None;
+        if let Some(session)=self.session.take(){
+            // Interrupt the shell immediately, not when its current command
+            // finishes. Give the worker a bounded moment to terminate it.
+            let _=session.control.send(Control::Close);
+            let until=Instant::now()+Duration::from_millis(200);
+            while session.alive()&&Instant::now()<until{thread::sleep(Duration::from_millis(10));}
+        }
+        self.started=None;
+        self.notice="Bash 因应用升级已中断。".into();
+    }
     fn disconnect(&mut self){
         self.refresh();
         self.pending=None;self.session=None;self.started=None;self.notice="Bash 已断开。".into();
@@ -583,6 +596,15 @@ mod tests{
         }
         assert!(panel.ready()&&panel.prompt()>prompt,"Ctrl+C did not interrupt foreground command: {}",panel.output);
     }
+    fn check_update_stop(panel:&mut TerminalPanel,bash:&str,ctx:&Context){
+        let prompt=panel.prompt();
+        panel.input="sleep 30".into();panel.submit_manual(bash,ctx);
+        thread::sleep(Duration::from_millis(150));panel.tick(ctx);
+        assert_eq!(panel.prompt(),prompt,"command must still be running");
+        let now=Instant::now();panel.stop_for_update();
+        assert!(now.elapsed()<Duration::from_secs(2),"update must not wait for command completion");
+        assert!(!panel.is_connected());assert!(panel.notice.contains("升级"));
+    }
     #[cfg(windows)]
     #[test]
     fn windows_conpty_git_bash_smoke(){
@@ -608,7 +630,7 @@ mod tests{
         assert!(panel.prompt()>before,"{}",panel.output);
         assert!(panel.output.lines().filter(|line|line.trim()=="/").count()>=2,"{}",panel.output);
         check_interrupt(&mut panel,&bash,&ctx);
-        panel.disconnect();
+        check_update_stop(&mut panel,&bash,&ctx);
         assert!(!panel.is_connected());
     }
 
@@ -638,7 +660,7 @@ mod tests{
         // The directory appears in actual pwd output twice (in addition to the command echo).
         assert!(panel.output.matches(&dir.path().display().to_string()).count()>=2);
         check_interrupt(&mut panel,"/bin/bash",&ctx);
-        panel.disconnect();
+        check_update_stop(&mut panel,"/bin/bash",&ctx);
         assert!(!panel.is_connected());
     }
 }
