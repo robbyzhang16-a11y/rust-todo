@@ -1,5 +1,9 @@
 //! Optional native-font mesh snapshot for the existing Windows CI review artifact.
-use super::super::{context::excerpt, model::Area, ProjectPanel};
+use super::super::{
+    context::excerpt,
+    model::{Area, Target},
+    ProjectPanel,
+};
 use super::props;
 use eframe::egui::{self, Color32, Context, Frame, Rect, Vec2};
 use serde_json::json;
@@ -79,6 +83,14 @@ fn optional_project_snapshot() {
         .add(Area::Projects, Some(root), "基础信息", BTreeMap::new())
         .unwrap();
     project.db.expanded.remove(&root);
+    project
+        .db
+        .set_public_reference(Target::project(test), "Redis 地址", true)
+        .unwrap();
+    project
+        .db
+        .set_public_reference(Target::project(test), "超时时间", true)
+        .unwrap();
     project.db.selected = test;
     let mut chat = ChatPanel::load(sandbox.path().to_path_buf());
     chat.add_project_context(excerpt(&project.db, test).unwrap());

@@ -9,5 +9,6 @@ pub use bridge::{ToolOp, ToolRequest};
 pub(super) use lifecycle::tool_name;
 #[cfg(test)]
 pub(super) use lifecycle::UPDATE_INTERRUPTED;
+pub(super) use worker::build_user_prompt;
 #[cfg(test)]
-pub(super) use worker::{build_user_prompt, run_agent, safe_error};
+pub(super) use worker::{run_agent, safe_error};

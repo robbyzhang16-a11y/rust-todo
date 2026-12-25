@@ -1,6 +1,7 @@
 //! AI chat subsystem: session orchestration on the GUI thread, isolated
 //! AgentAI execution, encrypted model settings and local conversation history.
 mod agent;
+mod composer;
 mod config;
 mod history;
 mod storage;
@@ -47,6 +48,8 @@ pub struct ChatPanel {
     corrupt_draft_recovery_failed: bool,
     message: String,
     input: String,
+    recall: composer::Recall,
+    editing: Option<composer::EditMessage>,
     rx: Option<mpsc::Receiver<WorkerEvent>>,
     cancel: Option<oneshot::Sender<()>>,
     run_progress: Option<RunProgress>,
@@ -117,6 +120,8 @@ impl ChatPanel {
             corrupt_draft_recovery_failed,
             message,
             input: current.input,
+            recall: composer::Recall::default(),
+            editing: None,
             rx: None,
             cancel: None,
             run_progress: None,

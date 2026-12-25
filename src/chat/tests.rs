@@ -1172,7 +1172,7 @@ fn optional_chat_snapshot() {
 // Exercise the real AgentAI + GenAI HTTP adapter, streaming tool call and second model round
 // against a local mock endpoint. No paid API or credentials are used.
 #[test]
-fn agentai_streams_and_invokes_registered_tool() {
+fn agentai_streams_and_invokes_registered_tool_beyond_eight_rounds() {
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
@@ -1259,18 +1259,37 @@ fn agentai_streams_and_invokes_registered_tool() {
             .unwrap()
             .iter()
             .any(|t| t["name"] == "list_tasks"));
-        let call = json!({"type":"function_call","id":"fc-1","call_id":"call-1","name":"list_tasks","arguments":"{\"query\":\"会议\"}","status":"completed"});
-        respond(
-            &mut first,
-            event(
-                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"list_tasks","arguments":""}}),
-            ) + &event(
-                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"query\":\"会议\"}"}),
-            ) + &event(
-                json!({"type":"response.output_item.done","output_index":0,"item":call.clone()}),
-            ) + &completed("resp-1", vec![call]),
-        );
-        drop(first);
+        // Ten independently streamed tool calls exercise the real runtime
+        // beyond the former eight-round cap.
+        let mut request_socket = first;
+        for round in 1..=10 {
+            if round > 1 {
+                request_socket = accept(&listener);
+                let (_, body) = request(&mut request_socket);
+                assert!(body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["type"] == "function_call_output"
+                        && m["output"].to_string().contains("total")));
+            }
+            let fc = format!("fc-{round}");
+            let call_id = format!("call-{round}");
+            let resp = format!("resp-{round}");
+            let args = r#"{"query":"会议"}"#;
+            let call = json!({"type":"function_call","id":fc,"call_id":call_id,"name":"list_tasks","arguments":args,"status":"completed"});
+            respond(
+                &mut request_socket,
+                event(
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":fc,"call_id":call_id,"name":"list_tasks","arguments":""}}),
+                ) + &event(
+                    json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":args}),
+                ) + &event(
+                    json!({"type":"response.output_item.done","output_index":0,"item":call.clone()}),
+                ) + &completed(&resp, vec![call]),
+            );
+        }
+        drop(request_socket);
         let mut second = accept(&listener);
         let (headers, body) = request(&mut second);
         assert!(headers.starts_with("POST /v1/responses "));
@@ -1287,7 +1306,7 @@ fn agentai_streams_and_invokes_registered_tool() {
             ) + &event(
                 json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"0 项"}),
             ) + &completed(
-                "resp-2",
+                "resp-11",
                 vec![
                     json!({"type":"message","id":"msg-2","role":"assistant","content":[{"type":"output_text","text":"已找到0 项","annotations":[]}]}),
                 ],
@@ -1323,7 +1342,7 @@ fn agentai_streams_and_invokes_registered_tool() {
             ))
     });
     let mut text = String::new();
-    let mut called = false;
+    let mut called = 0;
     let mut progress_seen = false;
     loop {
         match rx
@@ -1332,7 +1351,7 @@ fn agentai_streams_and_invokes_registered_tool() {
         {
             WorkerEvent::Request(req) => {
                 assert!(matches!(&req.op,ToolOp::ListTasks{query} if query=="会议"));
-                called = true;
+                called += 1;
                 req.finish(Ok(json!({"total":0,"tasks":[]})));
             }
             WorkerEvent::Progress(p) => {
@@ -1355,6 +1374,7 @@ fn agentai_streams_and_invokes_registered_tool() {
     drop(stop);
     runner.join().unwrap();
     server.join().unwrap();
-    assert!(called && progress_seen);
+    assert_eq!(called, 10);
+    assert!(progress_seen);
     assert!(text.contains("已找到0 项"));
 }

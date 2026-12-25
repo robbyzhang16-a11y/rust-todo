@@ -34,3 +34,9 @@
 - 保留原有 tasks.json、notes.json、projects.json、ai-chat.json、ai-settings.json、settings.json 和升级草稿文件格式；不迁移或重写已有数据。
 - 已有测试保留，包括界面实际渲染、项目复制继承、笔记选区、AI 工具及历史、MCP 权限、Bash 与自动升级。
 - 使用 cargo fmt --all -- --check 检查统一格式、cargo test --locked 执行回归；GitHub Windows CI 额外构建安装包、运行 Windows 平台测试，并验证从 v1.5.0 覆盖升级和数据保留。
+
+## v1.6.1 功能演进
+
+- Note 的定时保存由自身控制器维护首个未保存修改的 5 秒截止时间；应用壳仍负责退出与更新时的立即保存。
+- Chat 内部负责历史消息编辑、对话前缀恢复、输入框历史浏览和 Agent 生命周期。
+- Project 公共配置使用每个节点显式选择的键引用（旧数据默认空引用），不会隐式继承全部公共配置；全局值与局部属性原样保留。

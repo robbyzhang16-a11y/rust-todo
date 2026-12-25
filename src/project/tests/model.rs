@@ -39,6 +39,16 @@ fn nearest_inheritance_override_reset_global() {
         )
         .unwrap();
     let t = Target::project(n);
+    // Public keys start inactive; local and ancestor-local values still work.
+    assert!(db
+        .effective(t, true)
+        .iter()
+        .all(|e| e.key != "redis" && e.key != "region"));
+    db.set_public_reference(Target::project(p), "redis", true)
+        .unwrap();
+    db.set_public_reference(Target::project(env), "timeout", true)
+        .unwrap();
+    assert!(db.effective(t, true).iter().all(|e| e.key != "region"));
     assert_eq!(key(&db, t, "timeout").source, n);
     assert_eq!(key(&db, t, "database").source, env);
     assert_eq!(key(&db, t, "部署目录").source, p);
@@ -59,7 +69,11 @@ fn nearest_inheritance_override_reset_global() {
 #[test]
 fn subtree_copy_paste_independent_and_inherits_destination() {
     let mut db = ProjectDb::default();
-    db.global = props(&[("公共键", "默认值")]);
+    db.global = props(&[
+        ("公共键", "默认值"),
+        ("源公共键", "源"),
+        ("目标公共键", "目标"),
+    ]);
     let p = db
         .add(
             Area::Projects,
@@ -82,6 +96,12 @@ fn subtree_copy_paste_independent_and_inherits_destination() {
             props(&[("dest-only", "目标")]),
         )
         .unwrap();
+    db.set_public_reference(Target::project(c), "公共键", true)
+        .unwrap();
+    db.set_public_reference(Target::project(p), "源公共键", true)
+        .unwrap();
+    db.set_public_reference(Target::project(dest), "目标公共键", true)
+        .unwrap();
     let clip = db.copy_subtree(Target::project(c)).unwrap();
     let clone = db.paste_subtree(&clip, Some(dest)).unwrap();
     let cloned = db.descendants(Target::project(clone));
@@ -91,6 +111,15 @@ fn subtree_copy_paste_independent_and_inherits_destination() {
     assert_eq!(db.path(cloned_leaf), "目标项目 / 一级 / 二级");
     assert_eq!(key(&db, cloned_leaf, "公共键").value, "默认值");
     assert_eq!(key(&db, cloned_leaf, "dest-only").value, "目标");
+    assert_eq!(key(&db, cloned_leaf, "目标公共键").value, "目标");
+    assert!(db
+        .effective(cloned_leaf, true)
+        .iter()
+        .all(|e| e.key != "源公共键"));
+    assert_eq!(
+        db.direct_public_keys(Target::project(clone)).unwrap().len(),
+        1
+    );
     assert!(db
         .effective(cloned_leaf, true)
         .iter()
@@ -159,12 +188,38 @@ fn cycle_and_duplicate_sibling_rejected_and_no_secret_context() {
         .unwrap()["id"]
         .as_u64()
         .unwrap();
+    panel
+        .agent_write(
+            Some(GLOBAL),
+            None,
+            None,
+            Some(props(&[
+                ("public-visible", "selected-value"),
+                ("public-hidden", "unselected-value"),
+                ("public_token", "global-secret"),
+            ])),
+        )
+        .unwrap();
+    panel.prop_action(
+        Target::project(p),
+        super::super::PropAction::PublicReference("public-visible".into(), true),
+    );
+    panel.prop_action(
+        Target::project(p),
+        super::super::PropAction::PublicReference("public_token".into(), true),
+    );
     let attached = excerpt(&panel.db, c).unwrap();
     assert!(attached.text.contains("example.local"));
+    assert!(attached.text.contains("selected-value"));
+    assert!(!attached.text.contains("unselected-value"));
+    assert!(!attached.text.contains("global-secret"));
     assert!(!attached.text.contains("not-real-secret"));
     assert!(attached.text.contains(REDACTED));
     let data = panel.agent_read(c).unwrap().to_string();
     assert!(!data.contains("not-real-secret"));
+    assert!(!data.contains("global-secret"));
+    assert!(!data.contains("unselected-value"));
+    assert!(data.contains("selected-value"));
     assert!(data.contains(REDACTED));
     panel
         .agent_write(Some(c), None, None, Some(props(&[("new", "x")])))
@@ -176,4 +231,45 @@ fn cycle_and_duplicate_sibling_rejected_and_no_secret_context() {
     let mut corrupt = panel.db.clone();
     corrupt.projects[0].parent = Some(c);
     assert!(corrupt.validate().is_err());
+}
+
+#[test]
+fn direct_public_reference_unlink_and_global_rename_are_live() {
+    let mut db = ProjectDb::default();
+    db.global = props(&[("K", "v1"), ("new-global", "unselected")]);
+    let p = db
+        .add(Area::Projects, None, "P", props(&[("P", "parent-local")]))
+        .unwrap();
+    let a = db.add(Area::Projects, Some(p), "A", props(&[])).unwrap();
+    let b = db.add(Area::Projects, None, "B", props(&[])).unwrap();
+    let parent = Target::project(p);
+    let child = Target::project(a);
+    let unrelated = Target::project(b);
+    assert!(db.effective(child, true).iter().all(|e| e.key != "K"));
+    assert_eq!(key(&db, child, "P").value, "parent-local");
+    db.set_public_reference(parent, "K", true).unwrap();
+    assert_eq!(key(&db, child, "K").value, "v1");
+    assert!(db.effective(unrelated, true).is_empty());
+    assert!(db.direct_public_keys(child).unwrap().is_empty());
+    assert!(db.inherited_public_keys(child).contains("K"));
+    db.set_public_reference(child, "K", true).unwrap();
+    db.set_public_reference(parent, "K", false).unwrap();
+    assert_eq!(key(&db, child, "K").value, "v1");
+    assert!(db.effective(parent, true).iter().all(|e| e.key != "K"));
+    db.set_prop(Target::project(GLOBAL), Some("K"), "renamed", "v2")
+        .unwrap();
+    assert!(!db.direct_public_keys(child).unwrap().contains("K"));
+    assert!(db.direct_public_keys(child).unwrap().contains("renamed"));
+    assert_eq!(key(&db, child, "renamed").value, "v2");
+    db.set_public_reference(child, "renamed", false).unwrap();
+    assert!(db.effective(child, true).iter().all(|e| e.key != "renamed"));
+    db.set_public_reference(parent, "renamed", true).unwrap();
+    db.delete_prop(Target::project(GLOBAL), "renamed").unwrap();
+    db.global.insert("renamed".into(), "re-created".into());
+    assert!(db.direct_public_keys(parent).unwrap().is_empty());
+    assert!(db.effective(child, true).iter().all(|e| e.key != "renamed"));
+    assert!(db
+        .effective(child, true)
+        .iter()
+        .all(|e| e.key != "new-global"));
 }

@@ -63,6 +63,8 @@ impl ChatPanel {
         !self.pending.is_empty()
     }
     pub(in crate::chat) fn send(&mut self, ctx: &Context) {
+        self.recall.reset();
+        self.editing = None;
         if self.busy() || (self.input.trim().is_empty() && self.references.is_empty()) {
             return;
         }
@@ -109,6 +111,9 @@ impl ChatPanel {
             self.log_save_failed = prior_failed;
             return;
         }
+        self.start_worker(ctx, prompt);
+    }
+    pub(in crate::chat) fn start_worker(&mut self, ctx: &Context, prompt: String) {
         let (tx, rx) = mpsc::channel();
         let (stop, stop_rx) = oneshot::channel();
         let bridge = Bridge {
@@ -286,7 +291,7 @@ impl ChatPanel {
     }
     fn finish_worker(
         &mut self,
-        conversation: Conversation,
+        mut conversation: Conversation,
         answer: Option<String>,
         error: Option<String>,
     ) {
@@ -305,6 +310,16 @@ impl ChatPanel {
             self.last_activity = now_seconds();
         }
         self.mark_running_tools_interrupted();
+        // A failure or cancellation before streaming establishes progress
+        // may otherwise leave a visible user turn absent from the transcript.
+        if conversation.messages.len() == self.log.conversation.messages.len() {
+            if let Some(line) = self.log.lines.iter().rev().find(|l| l.role == "user") {
+                conversation.messages.push(Message::user(build_user_prompt(
+                    &line.text,
+                    &line.references,
+                )));
+            }
+        }
         self.log.conversation = conversation;
         self.rx = None;
         self.cancel = None;

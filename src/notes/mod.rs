@@ -5,12 +5,17 @@ mod storage;
 mod tests;
 mod ui;
 
-use crate::storage::AUTO_SAVE_DELAY;
 use chrono::{Local, Utc};
 use eframe::egui::Context;
 pub use model::NoteExcerpt;
 use model::{note_matches, NoteDb};
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+// Notes use a bounded first-dirty interval, independent of other editors.
+const NOTE_AUTOSAVE_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct NoteWorkspace {
     db: NoteDb,
@@ -92,34 +97,46 @@ impl NoteWorkspace {
         self.bash_command.take()
     }
     fn mark_dirty(&mut self, now: Instant) {
+        // Do not debounce each keystroke: continuous typing still saves within
+        // five seconds of the first uncommitted edit in the current batch.
+        self.next_save.get_or_insert(now + NOTE_AUTOSAVE_INTERVAL);
         self.dirty = true;
-        self.next_save = Some(now + AUTO_SAVE_DELAY);
         self.error = None;
     }
     pub fn flush(&mut self) -> bool {
+        self.flush_at(Instant::now())
+    }
+    fn flush_at(&mut self, now: Instant) -> bool {
         if !self.dirty {
+            self.next_save = None;
             return true;
         }
         if self.load_failed {
             return false;
         }
-        self.next_save = None;
         match self.db.save(&self.path) {
             Ok(()) => {
+                self.next_save = None;
                 self.dirty = false;
                 self.error = None;
                 true
             }
             Err(e) => {
+                // Keep all unsaved text and retry at the regular interval,
+                // rather than busy-looping or forgetting the pending save.
+                self.next_save = Some(now + NOTE_AUTOSAVE_INTERVAL);
                 self.error = Some(format!("笔记保存失败：{e}"));
                 false
             }
         }
     }
     pub fn auto_save(&mut self, ctx: &Context, now: Instant) {
+        if !self.dirty {
+            return;
+        }
         if let Some(at) = self.next_save {
             if now >= at {
-                self.flush();
+                self.flush_at(now);
                 ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(at - now);

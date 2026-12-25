@@ -88,6 +88,78 @@ fn project_tree_click_ctrl_q_and_inheritance_override_ui() {
         );
     }
     assert_eq!(panel.db.selected, c);
+    // Verify clicking the actual public-reference menu is required before the
+    // key appears in the table or in the Ctrl+Q context.
+    assert!(panel
+        .db
+        .effective(Target::project(c), true)
+        .iter()
+        .all(|e| e.key != "Redis 地址"));
+    let out = frame(&mut panel, vec![], &mut attached, none);
+    let menu = label(&out, "引用公共配置 (0)");
+    for pressed in [true, false] {
+        frame(
+            &mut panel,
+            vec![
+                egui::Event::PointerMoved(menu),
+                egui::Event::PointerButton {
+                    pos: menu,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: none,
+                },
+            ],
+            &mut attached,
+            none,
+        );
+    }
+    frame(&mut panel, vec![], &mut attached, none);
+    let out = frame(&mut panel, vec![], &mut attached, none);
+    let checkbox = label(&out, "Redis 地址");
+    for pressed in [true, false] {
+        frame(
+            &mut panel,
+            vec![
+                egui::Event::PointerMoved(checkbox),
+                egui::Event::PointerButton {
+                    pos: checkbox,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: none,
+                },
+            ],
+            &mut attached,
+            none,
+        );
+    }
+    assert!(panel
+        .db
+        .direct_public_keys(Target::project(c))
+        .unwrap()
+        .contains("Redis 地址"));
+    assert_eq!(
+        key(&panel.db, Target::project(c), "Redis 地址").source,
+        GLOBAL
+    );
+    // Dismiss the popup and explicitly focus the selected tree row.
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            frame(
+                &mut panel,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: none,
+                    },
+                ],
+                &mut attached,
+                none,
+            );
+        }
+    }
     let ctrl = egui::Modifiers {
         ctrl: true,
         command: true,

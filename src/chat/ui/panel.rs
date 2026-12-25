@@ -1,8 +1,9 @@
 //! Chat toolbar, history, composer and model configuration form.
+use super::input::{chat_input, recall_input};
 use super::markdown::render_markdown;
 use super::widgets::{
-    chat_icon, chat_input, legacy_tool_trace, paint_note_icon, reference_label, reference_tooltip,
-    task_card, tool_details, tool_row, user_bubble, Icon,
+    chat_icon, legacy_tool_trace, paint_note_icon, reference_label, reference_tooltip, task_card,
+    tool_details, tool_row, user_bubble, Icon,
 };
 use crate::chat::{
     abbrev,
@@ -138,6 +139,10 @@ impl ChatPanel {
                         if let Some(index)=remove{self.references.remove(index);}
                     }
                     let enabled=!self.busy();
+                    if enabled {
+                        let messages=self.recalled_messages();
+                        recall_input(ui,&mut self.input,&mut self.recall,&messages,self.input_ime);
+                    }
                     let send_key=chat_input(ui,&mut self.input,enabled,&mut self.input_ime,&mut self.focus_input,!self.references.is_empty());
                     ui.separator();
                     let mut send=false;
@@ -158,6 +163,9 @@ impl ChatPanel {
                     if send||send_key{self.send(ctx);}
                 });
             });
+        let mut edit_index = None;
+        let mut edit_cancel = false;
+        let mut edit_submit = false;
         egui::ScrollArea::vertical()
             .id_salt(("chat-history", self.active_id))
             .auto_shrink([false, false])
@@ -184,7 +192,59 @@ impl ChatPanel {
                     if line.role == "user" {
                         cards.clear();
                         ui.add_space(9.);
-                        user_bubble(ui, line);
+                        if let Some(edit) = self.editing.as_mut().filter(|e| e.index == index) {
+                            Frame::new()
+                                .fill(SELECT_ROW)
+                                .corner_radius(8)
+                                .inner_margin(8)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("编辑消息").size(12.).color(BLUE));
+                                    ui.add(
+                                        TextEdit::multiline(&mut edit.text)
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(3),
+                                    );
+                                    for reference in &line.references {
+                                        ui.label(
+                                            RichText::new(reference_label(reference))
+                                                .size(11.)
+                                                .color(BLUE),
+                                        )
+                                        .on_hover_text(reference_tooltip(reference));
+                                    }
+                                    ui.label(
+                                        RichText::new(
+                                            "重新生成将替换此后的对话；已执行的操作不会撤销。",
+                                        )
+                                        .size(11.)
+                                        .color(MUTED),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        edit_cancel = ui.add(quiet_button("取消")).clicked();
+                                        edit_submit = ui
+                                            .add_enabled(
+                                                !edit.text.trim().is_empty()
+                                                    || !line.references.is_empty(),
+                                                action_button("重新生成"),
+                                            )
+                                            .clicked();
+                                    });
+                                });
+                        } else {
+                            user_bubble(ui, line);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.busy() && !self.log_error,
+                                        quiet_button("编辑"),
+                                    )
+                                    .on_hover_text("编辑这条消息并重新生成")
+                                    .clicked()
+                                {
+                                    edit_index = Some(index);
+                                }
+                            });
+                        }
                     } else if line.role == "tool" {
                         ui.add_space(5.);
                         if let Some(trace) = &line.trace {
@@ -230,6 +290,15 @@ impl ChatPanel {
                     }
                 }
             });
+        if edit_cancel {
+            self.editing = None;
+        }
+        if let Some(index) = edit_index {
+            self.begin_edit(index);
+        }
+        if edit_submit {
+            self.regenerate(ctx);
+        }
     }
     /// Unified settings category content. Returns true after save or cancel.
     pub fn settings_ui(&mut self, ui: &mut egui::Ui) -> bool {

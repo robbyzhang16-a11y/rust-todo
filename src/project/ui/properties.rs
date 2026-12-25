@@ -42,12 +42,53 @@ impl ProjectPanel {
         ui.separator();
         ui.add_space(5.);
         let mut add = false;
+        let direct_public = self
+            .db
+            .direct_public_keys(target)
+            .cloned()
+            .unwrap_or_default();
+        let inherited_public = self.db.inherited_public_keys(target);
+        let public_keys: Vec<_> = if ProjectDb::is_global(target) {
+            vec![]
+        } else {
+            self.db.global.keys().cloned().collect()
+        };
+        let mut reference_changes = Vec::new();
         ui.horizontal_wrapped(|ui| {
             add = ui
                 .add_enabled(!self.load_failed, action_button("＋ 新建键值"))
                 .clicked();
             if !ProjectDb::is_global(target) {
                 ui.checkbox(&mut self.show_inherited, "显示继承属性");
+                ui.add_enabled_ui(!self.load_failed, |ui| {
+                    ui.menu_button(
+                        format!("引用公共配置 ({})", direct_public.len()),
+                        |ui| {
+                            ui.set_min_width(220.);
+                            ui.label(RichText::new("勾选要引用的公共键值，后续修改实时生效。").color(MUTED).size(12.));
+                            ui.label(RichText::new("本地及上级本地值优先。").color(MUTED).size(12.));
+                            ui.separator();
+                            if public_keys.is_empty() {
+                                ui.label(RichText::new("暂无公共键值，请先在公共配置中新建。").color(MUTED));
+                            } else {
+                                egui::ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                                    for key in &public_keys {
+                                        ui.horizontal(|ui| {
+                                            let mut selected = direct_public.contains(key);
+                                            if ui.checkbox(&mut selected, key).changed() {
+                                                reference_changes.push((key.clone(), selected));
+                                            }
+                                            if inherited_public.contains(key) {
+                                                ui.label(RichText::new("上级已引用").color(MUTED).size(11.))
+                                                    .on_hover_text("即使取消当前节点的勾选，也会继续继承上级的引用。");
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                        },
+                    );
+                });
             }
             if self.error.is_some() && ui.add(quiet_button("重试保存")).clicked() {
                 self.flush();
@@ -55,6 +96,9 @@ impl ProjectPanel {
         });
         if add {
             self.prop_action(target, PropAction::Add);
+        }
+        for (key, selected) in reference_changes {
+            self.prop_action(target, PropAction::PublicReference(key, selected));
         }
         ui.add_space(7.);
         let props = self.db.effective(target, self.show_inherited);
@@ -72,9 +116,9 @@ impl ProjectPanel {
         ui.add_space(7.);
         ui.label(
             RichText::new(if ProjectDb::is_global(target) {
-                "公共配置 · 所有项目默认继承"
+                "公共配置 · 项目手动选择引用，不自动继承"
             } else {
-                "当前节点 > 最近上级 > 公共配置"
+                "当前节点 > 最近上级 > 已引用的公共配置"
             })
             .size(12.)
             .color(MUTED),

@@ -24,12 +24,14 @@ fn legacy_templates_retained_through_project_edits() {
                 parent: None,
                 name: "旧模板".into(),
                 properties: props(&[("配置", "保留")]),
+                public_keys: Default::default(),
             },
             Node {
                 id: child,
                 parent: Some(tid),
                 name: "子节点".into(),
                 properties: props(&[("键", "值")]),
+                public_keys: Default::default(),
             },
         ],
     });
@@ -165,4 +167,29 @@ fn canceled_restart_clears_new_recovery_but_retains_editor() {
     assert!(ProjectPanel::load(dir.path().to_path_buf())
         .dialog
         .is_none());
+}
+
+#[test]
+fn older_project_files_preserve_local_and_global_data_but_do_not_auto_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("projects.json");
+    // v1.6.0 and older project nodes did not include public_keys.
+    fs::write(&path,r#"{"schema_version":1,"next_id":3,"global":{"public":"live"},"projects":[{"id":1,"parent":null,"name":"old","properties":{"local":"keep"}},{"id":2,"parent":1,"name":"child","properties":{}}],"templates":[],"selected":1,"expanded":[1]}"#).unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    let t = Target::project(1);
+    let child = Target::project(2);
+    assert!(!panel.load_failed);
+    assert_eq!(panel.db.global["public"], "live");
+    assert_eq!(panel.db.props(t).unwrap()["local"], "keep");
+    assert!(panel
+        .db
+        .effective(child, true)
+        .iter()
+        .all(|e| e.key != "public"));
+    assert!(panel.db.direct_public_keys(t).unwrap().is_empty());
+    panel.prop_action(t, PropAction::PublicReference("public".into(), true));
+    let loaded = ProjectDb::load(&path).unwrap();
+    assert!(loaded.direct_public_keys(t).unwrap().contains("public"));
+    assert_eq!(super::key(&loaded, child, "public").value, "live");
+    assert_eq!(super::key(&loaded, child, "local").value, "keep");
 }

@@ -1,4 +1,5 @@
 //! Project registry domain model and tree operations; independent of UI, disk, and AI.
+mod properties;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -16,6 +17,10 @@ pub(super) struct Node {
     pub(super) name: String,
     #[serde(default)]
     pub(super) properties: BTreeMap<String, String>,
+    /// Explicit links to public keys. Missing fields in older project files
+    /// intentionally mean no links, rather than inheriting the entire registry.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) public_keys: BTreeSet<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Template {
@@ -140,6 +145,11 @@ impl ProjectDb {
                     return Err("节点 ID 或同级名称无效。".into());
                 }
                 validate_props(&n.properties)?;
+                for key in &n.public_keys {
+                    if valid_key(key)? != *key {
+                        return Err("引用公共配置的键名无效。".into());
+                    }
+                }
                 // The flat representation avoids recursive deserialization and
                 // allows explicit checks for cycles and excessively deep trees.
                 let mut at = n.parent;
@@ -301,6 +311,7 @@ impl ProjectDb {
             parent,
             name,
             properties: props,
+            public_keys: BTreeSet::new(),
         });
         if area == Area::Projects {
             self.selected = id;
@@ -363,86 +374,6 @@ impl ProjectDb {
         }
         Ok(())
     }
-    pub(super) fn effective(&self, target: Target, inherited: bool) -> Vec<Effective> {
-        let mut all: BTreeMap<String, Effective> = BTreeMap::new();
-        let Some(props) = self.props(target) else {
-            return vec![];
-        };
-        for (k, v) in props {
-            all.insert(
-                k.clone(),
-                Effective {
-                    key: k.clone(),
-                    value: v.clone(),
-                    source: target.id,
-                },
-            );
-        }
-        if inherited && !Self::is_global(target) {
-            let mut at = self.node(target).and_then(|n| n.parent);
-            let mut depth = 0;
-            while let Some(id) = at {
-                let Some(n) = self.node(Target {
-                    area: target.area,
-                    id,
-                }) else {
-                    break;
-                };
-                for (k, v) in &n.properties {
-                    all.entry(k.clone()).or_insert_with(|| Effective {
-                        key: k.clone(),
-                        value: v.clone(),
-                        source: id,
-                    });
-                }
-                at = n.parent;
-                depth += 1;
-                if depth >= MAX_DEPTH {
-                    break;
-                }
-            }
-            if target.area == Area::Projects {
-                for (k, v) in &self.global {
-                    all.entry(k.clone()).or_insert_with(|| Effective {
-                        key: k.clone(),
-                        value: v.clone(),
-                        source: GLOBAL,
-                    });
-                }
-            }
-        }
-        all.into_values().collect()
-    }
-    pub(super) fn override_key(&mut self, target: Target, key: &str) -> Result<(), String> {
-        let e = self
-            .effective(target, true)
-            .into_iter()
-            .find(|p| p.key == key && p.source != target.id)
-            .ok_or("没有可覆盖的继承属性。")?;
-        self.props_mut(target)?.insert(e.key, e.value);
-        Ok(())
-    }
-    pub(super) fn set_prop(
-        &mut self,
-        target: Target,
-        old: Option<&str>,
-        key: &str,
-        value: &str,
-    ) -> Result<(String, String), String> {
-        let key = valid_key(key)?;
-        valid_value(value)?;
-        let props = self.props_mut(target)?;
-        if Some(key.as_str()) != old && props.contains_key(&key) {
-            return Err("当前节点已经存在这个键。".into());
-        }
-        if let Some(old) = old {
-            if old != key {
-                props.remove(old);
-            }
-        }
-        props.insert(key.clone(), value.to_owned());
-        Ok((key, value.to_owned()))
-    }
     /// A copy is a detached in-memory snapshot, not a reference to the source
     /// or a system clipboard entry. Secret-bearing local values stay local.
     pub(super) fn copy_subtree(&self, source: Target) -> Result<ProjectClip, String> {
@@ -456,6 +387,7 @@ impl ProjectDb {
                     parent: None,
                     name: "公共配置 - 副本".into(),
                     properties: self.global.clone(),
+                    public_keys: BTreeSet::new(),
                 }],
             });
         }
@@ -532,6 +464,12 @@ impl ProjectDb {
                     original.name.clone()
                 },
                 properties: original.properties.clone(),
+                public_keys: original
+                    .public_keys
+                    .iter()
+                    .filter(|key| self.global.contains_key(*key))
+                    .cloned()
+                    .collect(),
             });
         }
         let new_root = cloned[0].id;

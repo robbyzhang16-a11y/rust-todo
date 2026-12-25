@@ -265,7 +265,7 @@ pub(super) fn load_sessions(dir: &Path) -> LoadedHistory {
 
 impl ChatPanel {
     pub(super) fn has_composer_drafts(&self) -> bool {
-        !self.input.is_empty()
+        !self.recall.persisted_input(&self.input).is_empty()
             || !self.references.is_empty()
             || self.drafts.values().any(SessionDraft::has_content)
     }
@@ -279,7 +279,7 @@ impl ChatPanel {
             return !self.has_composer_drafts();
         }
         let draft = SessionDraft {
-            input: self.input.clone(),
+            input: self.recall.persisted_input(&self.input),
             references: self.references.clone(),
         };
         let path = self.dir.join(CORRUPT_CHAT_RECOVERY_FILE);
@@ -330,7 +330,7 @@ impl ChatPanel {
             }))
             .collect();
         let current = SessionDraft {
-            input: self.input.clone(),
+            input: self.recall.persisted_input(&self.input),
             references: self.references.clone(),
         };
         let mut drafts = self
@@ -429,6 +429,8 @@ impl ChatPanel {
         self.activate(new);
     }
     fn activate(&mut self, chosen: ChatSession) {
+        self.recall.restore(&mut self.input);
+        self.editing = None;
         let old = ChatSession {
             id: self.active_id,
             last_activity: self.last_activity,

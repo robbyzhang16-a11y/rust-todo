@@ -49,7 +49,7 @@ fn autosave_plain_text_and_tab_lifecycle() {
     ws.edit_changed(first, now);
     ws.auto_save(&ctx, now);
     assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "");
-    ws.auto_save(&ctx, now + AUTO_SAVE_DELAY);
+    ws.auto_save(&ctx, now + NOTE_AUTOSAVE_INTERVAL);
     assert_eq!(
         NoteDb::load(&path).unwrap().notes[0].body,
         "# literal\n  **原文**\n"
@@ -78,6 +78,127 @@ fn autosave_plain_text_and_tab_lifecycle() {
     assert_eq!(reopened.db.active, Some(first));
     assert!(reopened.can_restart());
 }
+#[test]
+fn continuous_typing_saves_every_dirty_interval_and_clean_frames_do_not_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.json");
+    let mut ws = NoteWorkspace::load(path.clone());
+    let ctx = Context::default();
+    ws.new_note();
+    let id = ws.db.active.unwrap();
+    let start = Instant::now();
+    for seconds in 0..=4 {
+        let now = start + Duration::from_secs(seconds);
+        ws.db.notes[0].body.push('字');
+        ws.edit_changed(id, now);
+        assert_eq!(ws.next_save, Some(start + Duration::from_secs(5)));
+        ws.auto_save(&ctx, now);
+        assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "");
+    }
+    // Typing on the deadline still saves the latest content, rather than
+    // delaying the first write until the user stops.
+    let first_deadline = start + Duration::from_secs(5);
+    ws.db.notes[0].body.push('字');
+    ws.edit_changed(id, first_deadline);
+    ws.auto_save(&ctx, first_deadline);
+    assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "字".repeat(6));
+    assert!(!ws.dirty);
+    assert_eq!(ws.next_save, None);
+
+    // A second uninterrupted batch receives its own fixed deadline.
+    for seconds in 6..=10 {
+        let now = start + Duration::from_secs(seconds);
+        ws.db.notes[0].body.push('字');
+        ws.edit_changed(id, now);
+        assert_eq!(ws.next_save, Some(start + Duration::from_secs(11)));
+        ws.auto_save(&ctx, now);
+        assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "字".repeat(6));
+    }
+    ws.auto_save(&ctx, start + Duration::from_secs(11));
+    assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "字".repeat(11));
+
+    // Replacing a fixture file after a successful save makes any redundant
+    // clean-state write observable without relying on timestamp granularity.
+    fs::write(&path, "unchanged external fixture").unwrap();
+    ws.auto_save(&ctx, start + Duration::from_secs(30));
+    assert!(ws.flush());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "unchanged external fixture"
+    );
+}
+
+#[test]
+fn automatic_save_failure_retains_text_and_retries_at_five_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.json");
+    let blocked = dir.path().join("blocked");
+    fs::write(&blocked, "keep").unwrap();
+    let mut ws = NoteWorkspace::load(path.clone());
+    let ctx = Context::default();
+    ws.new_note();
+    let id = ws.db.active.unwrap();
+    let start = Instant::now();
+    ws.db.notes[0].body = "不能丢失".into();
+    ws.edit_changed(id, start);
+    ws.path = blocked.join("notes.json");
+    let deadline = start + NOTE_AUTOSAVE_INTERVAL;
+    ws.auto_save(&ctx, deadline);
+    assert!(ws.dirty);
+    assert!(ws.error.is_some());
+    assert_eq!(ws.next_save, Some(deadline + NOTE_AUTOSAVE_INTERVAL));
+    ws.path = path.clone();
+    ws.auto_save(&ctx, deadline + Duration::from_secs(4));
+    assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "");
+    ws.auto_save(&ctx, deadline + NOTE_AUTOSAVE_INTERVAL);
+    assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "不能丢失");
+    assert!(!ws.dirty);
+    assert!(ws.error.is_none());
+    assert_eq!(fs::read_to_string(blocked).unwrap(), "keep");
+}
+
+#[test]
+fn editor_text_input_keeps_first_save_deadline_and_flush_preserves_latest_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.json");
+    let mut ws = NoteWorkspace::load(path.clone());
+    ws.new_note();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let size = Vec2::new(1200., 760.);
+    let frame = |ws: &mut NoteWorkspace, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| ws.show(ctx),
+        )
+    };
+    frame(&mut ws, vec![]);
+    frame(&mut ws, vec![]);
+    assert!(ctx.memory(|m| m.focused()).is_some());
+    frame(&mut ws, vec![egui::Event::Text("第一段".into())]);
+    let deadline = ws.next_save.expect("UI editor schedules the first save");
+    frame(&mut ws, vec![egui::Event::Text("第二段".into())]);
+    assert_eq!(ws.next_save, Some(deadline));
+    assert_eq!(ws.db.notes[0].body, "第一段第二段");
+    ws.auto_save(&ctx, deadline - Duration::from_millis(1));
+    assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "");
+    ws.auto_save(&ctx, deadline);
+    assert_eq!(NoteDb::load(&path).unwrap().notes[0].body, "第一段第二段");
+
+    frame(&mut ws, vec![egui::Event::Text("最后一段".into())]);
+    assert!(ws.dirty);
+    assert!(ws.flush(), "exit / upgrade flush must not wait for timer");
+    assert_eq!(
+        NoteDb::load(&path).unwrap().notes[0].body,
+        "第一段第二段最后一段"
+    );
+    assert_eq!(ws.next_save, None);
+}
+
 #[test]
 fn failed_write_keeps_editor_and_blocks_exit_until_retry() {
     let dir = tempfile::tempdir().unwrap();

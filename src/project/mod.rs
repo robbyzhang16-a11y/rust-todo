@@ -81,6 +81,7 @@ enum PropAction {
     Add,
     Override(String),
     Delete(String),
+    PublicReference(String, bool),
 }
 
 pub struct ProjectPanel {
@@ -426,14 +427,22 @@ impl ProjectPanel {
                     Err(e) => self.error = Some(e),
                 }
             }
-            PropAction::Delete(k) => {
+            PropAction::PublicReference(key, selected) => {
                 let mut next = self.db.clone();
                 let res = next
-                    .props_mut(target)
-                    .map(|p| {
-                        p.remove(&k);
-                    })
+                    .set_public_reference(target, &key, selected)
                     .and_then(|_| self.commit(next));
+                if let Err(e) = res {
+                    self.error = Some(e);
+                } else if selected {
+                    // Immediately expose the newly linked value even when the
+                    // user had hidden inherited properties.
+                    self.show_inherited = true;
+                }
+            }
+            PropAction::Delete(k) => {
+                let mut next = self.db.clone();
+                let res = next.delete_prop(target, &k).and_then(|_| self.commit(next));
                 match res {
                     Ok(()) => {
                         if self.draft.as_ref().is_some_and(|d| {

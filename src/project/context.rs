@@ -84,7 +84,7 @@ pub(super) fn excerpt(db: &ProjectDb, id: u64) -> Option<ProjectExcerpt> {
     let path = db.path(target);
     let mut text = String::new();
     let title = db.title(target).to_owned();
-    if !append_bounded(&mut text,&format!("项目节点 #{}：{}\n继承顺序：当前节点 > 最近上级 > 公共配置。\n明显的密码、密钥、令牌字段值已遮蔽。\n",id,path)){
+    if !append_bounded(&mut text,&format!("项目节点 #{}：{}\n继承顺序：当前节点 > 最近上级 > 已手动引用的公共配置。未引用公共键不生效。\n明显的密码、密钥、令牌字段值已遮蔽。\n",id,path)){
         return Some(ProjectExcerpt{id,title,path:bounded_path(&path),text});
     }
     'nodes: for node_id in db.descendants(target) {
@@ -95,6 +95,8 @@ pub(super) fn excerpt(db: &ProjectDb, id: u64) -> Option<ProjectExcerpt> {
         for p in db.effective(t, true) {
             let source = if p.source == node_id {
                 "当前节点".into()
+            } else if p.source == GLOBAL {
+                "公共配置（手动引用）".into()
             } else {
                 db.path(Target::project(p.source))
             };
@@ -160,10 +162,12 @@ impl ProjectPanel {
         for p in self.db.effective(t, true) {
             let source = if p.source == id {
                 "当前节点".into()
+            } else if p.source == GLOBAL {
+                "公共配置（手动引用）".into()
             } else {
                 self.db.path(Target::project(p.source))
             };
-            let item = json!({"key":p.key,"value":ai_value(&p.key,&p.value),"source":source,"source_id":p.source,"inherited":p.source!=id,"redacted":sensitive(&p.key)});
+            let item = json!({"key":p.key,"value":ai_value(&p.key,&p.value),"source":source,"source_id":p.source,"inherited":p.source!=id,"public_reference":id!=GLOBAL&&p.source==GLOBAL,"redacted":sensitive(&p.key)});
             let cost = item.to_string().len();
             if cost > budget {
                 truncated = true;
@@ -184,8 +188,20 @@ impl ProjectPanel {
                 children.push(item);
             }
         }
+        let mut public_keys = Vec::new();
+        if let Some(keys) = self.db.direct_public_keys(t) {
+            for key in keys {
+                let cost = json!(key).to_string().len() + 1;
+                if cost > budget {
+                    truncated = true;
+                    break;
+                }
+                budget -= cost;
+                public_keys.push(key);
+            }
+        }
         Ok(
-            json!({"id":id,"title":self.db.title(t),"path":bounded_path(&self.db.path(t)),"properties":properties,"children":children,"redaction":"明显的密码、密钥、令牌字段值已遮蔽","truncated":truncated}),
+            json!({"id":id,"title":self.db.title(t),"path":bounded_path(&self.db.path(t)),"properties":properties,"children":children,"public_config_mode":"manual","direct_public_keys":public_keys,"redaction":"明显的密码、密钥、令牌字段值已遮蔽","truncated":truncated}),
         )
     }
     pub fn agent_write(

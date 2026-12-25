@@ -8,8 +8,7 @@ use crate::theme::{heading, BG, BLUE, LINE, MUTED, RED, TEXT};
 use crate::todo::presentation::status_color as color;
 use crate::todo::Status;
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit,
-    Vec2,
+    self, Align, Align2, Color32, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, Vec2,
 };
 use serde_json::Value;
 #[derive(Clone, Copy)]
@@ -349,56 +348,6 @@ pub(super) fn task_card(ui: &mut egui::Ui, card: &TaskCard) -> egui::Response {
         fg,
     );
     response.on_hover_text(format!("打开任务：{}", card.title))
-}
-pub(in crate::chat) fn chat_input(
-    ui: &mut egui::Ui,
-    text: &mut String,
-    enabled: bool,
-    ime: &mut bool,
-    focus: &mut bool,
-    has_reference: bool,
-) -> bool {
-    let id = egui::Id::new("ai-chat-message");
-    let focused = ui.memory(|m| m.has_focus(id));
-    let mut composing = *ime;
-    let mut ime_event = false;
-    let enter=ui.input(|i|{
-        for ev in &i.events{
-            if focused{if let egui::Event::Ime(event)=ev{
-                ime_event=true;
-                match event{egui::ImeEvent::Enabled=>composing=true,egui::ImeEvent::Preedit(s)=>composing=!s.is_empty(),egui::ImeEvent::Commit(_)|egui::ImeEvent::Disabled=>composing=false}
-            }}
-        }
-        i.events.iter().any(|ev|matches!(ev,egui::Event::Key{key:egui::Key::Enter,pressed:true,repeat:false,modifiers,..} if !modifiers.shift&&!modifiers.alt))
-    });
-    if !focused {
-        composing = false;
-    }
-    *ime = composing;
-    let input = ui.add_enabled(
-        enabled,
-        TextEdit::multiline(text)
-            .id(id)
-            .return_key(egui::KeyboardShortcut::new(
-                egui::Modifiers::SHIFT,
-                egui::Key::Enter,
-            ))
-            .desired_width(f32::INFINITY)
-            .desired_rows(3)
-            .frame(false)
-            .margin(egui::Margin::symmetric(1, 3))
-            .hint_text("输入消息…（Enter 发送）"),
-    );
-    if enabled && *focus {
-        input.request_focus();
-        *focus = false;
-    }
-    enabled
-        && input.has_focus()
-        && enter
-        && !composing
-        && !ime_event
-        && (!text.trim().is_empty() || has_reference)
 }
 pub(super) fn reference_label(r: &ChatReference) -> String {
     match r {
