@@ -51,7 +51,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/rust-todo.exe).Path
           $output = (Resolve-Path dist).Path
-          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.3.0" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
+          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.4.0" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path dist/RustTodo-Setup-x64.exe)) { throw "Installer missing" }
       - name: Verify upgrade, icon, shortcut cleanup and uninstall
@@ -60,7 +60,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force prior | Out-Null
-          gh release download v1.2.2 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
+          gh release download v1.3.0 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $p = Start-Process -FilePath (Resolve-Path prior/RustTodo-Setup-x64.exe) -ArgumentList '/S' -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Previous installer failed" }
@@ -78,8 +78,14 @@ jobs:
           '{"base_url":"https://example.com/v1","model":"legacy-test-model","protected_key":[]}' | Set-Content -Encoding ascii $settingsFile
           $settingsBefore = (Get-FileHash $settingsFile).Hash
           $chatFile = Join-Path $dataDir 'ai-chat.json'
-          '{"conversation":{"messages":[]},"lines":[{"role":"user","text":"legacy-chat"}],"endpoint":"","model":""}' | Set-Content -Encoding ascii $chatFile
+          '{"version":1,"active_id":1,"next_id":2,"sessions":[{"id":1,"last_activity":1798167000,"log":{"conversation":{"messages":[]},"lines":[{"role":"user","text":"existing-chat","references":[{"id":1,"title":"existing-note","start_line":1,"end_line":1,"text":"keep plain text"}]}],"endpoint":"","model":""}}]}' | Set-Content -Encoding ascii $chatFile
           $chatBefore = (Get-FileHash $chatFile).Hash
+          $generalFile = Join-Path $dataDir 'settings.json'
+          '{"bash_path":""}' | Set-Content -Encoding ascii $generalFile
+          $generalBefore = (Get-FileHash $generalFile).Hash
+          $projectFile = Join-Path $dataDir 'projects.json'
+          '{"schema_version":1,"next_id":4,"global":{"region":"test"},"projects":[{"id":1,"parent":null,"name":"existing-project","properties":{"api":"https://example.com"}}],"templates":[{"id":2,"nodes":[{"id":2,"parent":null,"name":"template","properties":{}},{"id":3,"parent":2,"name":"test","properties":{"db":"fixture"}}]}],"selected":1,"expanded":[]}' | Set-Content -Encoding ascii $projectFile
+          $projectBefore = (Get-FileHash $projectFile).Hash
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\RustTodo'
           $stage = Join-Path $dataDir 'updates\rusttodo-ci'
           New-Item -ItemType Directory -Force $stage | Out-Null
@@ -90,7 +96,7 @@ jobs:
           $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
           $bytes = (Get-Item $installer).Length
           $parent = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 3"' -PassThru
-          $args = '--apply-update {0} "{1}" "{2}" 1.3.0 {3} {4}' -f $parent.Id, (Join-Path $dir 'rust-todo.exe'), $installer, $bytes, $hash
+          $args = '--apply-update {0} "{1}" "{2}" 1.4.0 {3} {4}' -f $parent.Id, (Join-Path $dir 'rust-todo.exe'), $installer, $bytes, $hash
           $p = Start-Process -FilePath $helper -ArgumentList $args -PassThru
           if (!$p.WaitForExit(180000)) { throw "In-app update timed out" }
           if ($p.ExitCode -ne 0) { throw "In-app updater failed: $($p.ExitCode)" }
@@ -101,6 +107,8 @@ jobs:
           if ((Get-FileHash $notesFile).Hash -ne $notesBefore) { throw "Upgrade changed local note data" }
           if ((Get-FileHash $settingsFile).Hash -ne $settingsBefore) { throw "Upgrade changed local AI settings" }
           if ((Get-FileHash $chatFile).Hash -ne $chatBefore) { throw "Upgrade changed local AI chat" }
+          if ((Get-FileHash $generalFile).Hash -ne $generalBefore) { throw "Upgrade changed general settings" }
+          if ((Get-FileHash $projectFile).Hash -ne $projectBefore) { throw "Upgrade changed Project data" }
           $links = @(Get-ChildItem -LiteralPath $menu -Filter '*.lnk')
           if ($links.Count -ne 1 -or $links[0].Name -ne 'Rust Todo.lnk') { throw "Legacy shortcut not removed: $($links.Name -join ', ')" }
           Add-Type @'
@@ -126,15 +134,15 @@ jobs:
         with:
           name: RustTodo-Windows-x64
           path: dist/*
-      - name: Publish v1.3.0 release
+      - name: Publish v1.4.0 release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v1.3.0 --repo "$env:GITHUB_REPOSITORY" 2>$null
+          gh release view v1.4.0 --repo "$env:GITHUB_REPOSITORY" 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "v1.3.0 already exists; preserving published installer"
+            Write-Host "v1.4.0 already exists; preserving published installer"
             exit 0
           }
-          gh release create v1.3.0 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.3.0' --notes 'Embedded Bash terminal, multi-row note tabs, full-text note search and direct deletion, Ctrl+Q note context, multi-session AI history, refreshed code blocks, unified settings, reuse of local Codex MCP and Skills. Verified in-app upgrade from v1.2.2.'
+          gh release create v1.4.0 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.4.0' --notes 'Registry-style Project module with shared inherited properties, project templates in Settings and Ctrl+Q AI context. Full Access now includes enabled MCP tools; Windows MCP launches without an independent console. Verified in-app upgrade from v1.3.0.'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

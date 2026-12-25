@@ -32,7 +32,7 @@ impl GeneralSettings {
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum RightTab{#[default] Ai,Bash}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-enum Category{#[default] General,Ai}
+enum Category{#[default] General,Ai,Project}
 #[derive(Default)]
 pub struct RightWorkspace{
     tab:RightTab,
@@ -73,15 +73,16 @@ impl RightWorkspace{
         if category==Category::Ai{self.ai_extensions=false;}
         self.settings_visible=true;
     }
-    pub fn open_settings(&mut self,chat:&mut ChatPanel){self.begin_settings(chat,Category::General);}
+    pub fn open_settings(&mut self,chat:&mut ChatPanel){if !self.settings_visible{self.begin_settings(chat,Category::General);}}
     fn close_settings(&mut self,chat:&mut ChatPanel){
         self.settings_visible=false;self.draft=None;chat.close_settings();
     }
+    pub fn settings_is_open(&self)->bool{self.settings_visible}
     pub fn can_restart(&self)->bool{!self.settings_visible&&!self.terminal.is_connected()}
     pub fn is_expanded(&self)->bool{self.expanded}
     pub fn show(&mut self,ctx:&Context,chat:&mut ChatPanel){
         self.expanded=false;
-        if chat.take_settings_request(){self.begin_settings(chat,Category::Ai);}
+        if chat.take_settings_request()&&!self.settings_visible{self.begin_settings(chat,Category::Ai);}
         if !chat.visible{return;}
         let w=ctx.available_rect().width().max(1.);
         // Leave only the draggable seam at maximum width so the panel can be restored.
@@ -110,15 +111,16 @@ impl RightWorkspace{
                 }
             });
     }
-    pub fn settings_dialog(&mut self,ctx:&Context,chat:&mut ChatPanel){
-        if chat.take_settings_request(){self.begin_settings(chat,Category::Ai);}
+    pub fn settings_dialog(&mut self,ctx:&Context,chat:&mut ChatPanel,project:&mut crate::project::ProjectPanel){
+        if chat.take_settings_request()&&!self.settings_visible{self.begin_settings(chat,Category::Ai);}
         if !self.settings_visible{return;}
         let mut open=true;let mut done=false;
         egui::Window::new("设置").id(egui::Id::new("unified-settings")).open(&mut open).collapsible(false).resizable(true)
             .default_width(560.).default_height(400.).show(ctx,|ui|{
                 ui.horizontal(|ui|{
-                    if chip(ui,"通用",88.,self.category==Category::General,30.).clicked(){self.category=Category::General;}
-                    if chip(ui,"AI",88.,self.category==Category::Ai,30.).clicked(){self.category=Category::Ai;}
+                    if chip(ui,"通用",88.,self.category==Category::General,30.).clicked()&&(self.category!=Category::Project||project.leave_settings()){self.category=Category::General;}
+                    if chip(ui,"AI",88.,self.category==Category::Ai,30.).clicked()&&(self.category!=Category::Project||project.leave_settings()){self.category=Category::Ai;}
+                    if chip(ui,"Project",88.,self.category==Category::Project,30.).clicked(){self.category=Category::Project;}
                 });
                 ui.separator();ui.add_space(8.);
                 egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-150.).max(100.)).show(ui,|ui|match self.category{
@@ -159,9 +161,10 @@ impl RightWorkspace{
                             ui.add_enabled_ui(!chat.busy(),|ui|{if let Some(extensions)=self.extensions.as_mut(){extensions.show(ui);}});
                         }else{done=chat.settings_ui(ui);}
                     }
+                    Category::Project=>project.show_settings(ui),
                 });
             });
-        if done||!open{self.close_settings(chat);}
+        if (done||!open)&&(self.category!=Category::Project||project.leave_settings()){self.close_settings(chat);}
     }
 }
 

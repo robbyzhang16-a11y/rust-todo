@@ -323,8 +323,17 @@ impl Connection {
                         if let Some((_,value))=arg.split_once('='){secrets.push(value.into());}else{next_is_secret=true;}
                     }
                 }
+                // rmcp adds a JobObject wrapper on Windows for process-tree
+                // cleanup. A raw Command::creation_flags value is overwritten
+                // when that wrapper suspends/resumes the process. Register the
+                // CreationFlags wrapper instead; process-wrap merges the flags.
                 #[cfg(windows)]
-                cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                let cmd = {
+                    use rmcp::transport::child_process::process_wrap::tokio::{CommandWrap,CreationFlags};
+                    let mut wrapped=CommandWrap::from(cmd);
+                    wrapped.wrap(CreationFlags(0x08000000)); // CREATE_NO_WINDOW
+                    wrapped
+                };
                 let (transport, _) = TokioChildProcess::builder(cmd).stderr(Stdio::null()).max_line_length(256 * 1024).spawn()
                     .map_err(|_| format!("MCP {}：启动失败，请检查命令路径和参数", server.name))?;
                 ().serve(transport).await.map_err(|_| format!("MCP {}：stdio 握手失败", server.name))?
@@ -495,15 +504,16 @@ fn skill_catalog(dirs: &[String], disabled:&[PathBuf]) -> BTreeMap<String, Skill
 #[derive(Default)]
 pub struct ExtensionRuntime {
     settings: ExtensionSettings,
+    full_access: bool,
     config_error: Option<String>,
     connections: BTreeMap<String, Connection>,
     skills: Option<BTreeMap<String, Skill>>,
 }
 impl ExtensionRuntime {
-    pub fn load(dir: &Path) -> Self {
+    pub fn load(dir: &Path, full_access:bool) -> Self {
         match ExtensionSettings::load(dir) {
-            Ok(settings) => Self {settings,..Self::default()},
-            Err(e) => Self {config_error:Some(e),..Self::default()},
+            Ok(settings) => Self {settings,full_access,..Self::default()},
+            Err(e) => Self {config_error:Some(e),full_access,..Self::default()},
         }
     }
     fn server(&self, name: &str) -> Result<&Server,String> {
@@ -511,8 +521,10 @@ impl ExtensionRuntime {
         self.settings.servers.iter().find(|s| s.name == name && s.enabled && s.issue.is_none())
             .ok_or_else(|| "MCP 服务不存在、未启用或与 Codex 配置不兼容".into())
     }
-    pub fn requires_confirmation(&self, server: &str) -> Result<bool,String> {
-        self.server(server)?; Ok(true)
+    pub fn requires_confirmation(&self, server: &str, tool:&str) -> Result<bool,String> {
+        let config=self.server(server)?;
+        if !config.allows_tool(tool){return Err("该工具已在 Codex 配置中禁用".into());}
+        Ok(!self.full_access)
     }
     async fn connect(&mut self, name: &str) -> Result<&mut Connection,String> {
         if !self.connections.contains_key(name) {
@@ -525,14 +537,17 @@ impl ExtensionRuntime {
     }
     pub async fn list_tools(&mut self, server: Option<&str>) -> Result<String,String> {
         if let Some(e) = &self.config_error { return Err(e.clone()); }
+        let needs_confirmation=!self.full_access;
         if let Some(server) = server.filter(|s| !s.is_empty()) {
             let conn = self.connect(server).await?;
-            return Ok(bounded_json(conn.tools.values().cloned().collect(),"mcp_tools"));
+            return Ok(bounded_json(conn.tools.values().cloned().map(|mut tool|{
+                tool["requiresConfirmation"]=json!(needs_confirmation);tool
+            }).collect(),"mcp_tools"));
         }
         // Return enabled server IDs first. A particular server is started only
         // when the model asks to discover/use it, not when listing configuration.
         let entries = self.settings.servers.iter().filter(|s| s.enabled&&s.issue.is_none())
-            .map(|s|json!({"server":s.name,"transport":s.transport,"requiresConfirmation":true}))
+            .map(|s|json!({"server":s.name,"transport":s.transport,"requiresConfirmation":needs_confirmation}))
             .collect();
         Ok(bounded_json(entries,"mcp_servers—call list_mcp_tools with server ID to discover tools"))
     }
@@ -624,7 +639,7 @@ impl ExtensionPanel {
                     else{ui.label(RichText::new("已配置").color(super::BLUE));}
                 });
             }
-            ui.label(RichText::new("外部工具调用逐次确认。不读取 Codex 登录凭据、缓存 OAuth Token 或插件账户，不调用动态认证辅助命令。").size(12.).color(super::MUTED));
+            ui.label(RichText::new("MCP 调用遵循 AI 的 Full Access 设置：开启时无需逐次确认，关闭时每次确认。Codex 禁用的服务和工具始终不可调用。不读取 Codex 登录凭据、缓存 OAuth Token 或插件账户，不调用动态认证辅助命令。").size(12.).color(super::MUTED));
             ui.separator();ui.heading("Skill");
             for dir in &settings.skill_dirs{ui.label(RichText::new(dir).color(super::MUTED).size(11.));}
             if ui.button("查看已发现 Skill").clicked(){
@@ -644,7 +659,7 @@ impl ExtensionPanel {
 mod tests {
     use super::*;
     use std::io::Write;
-    #[test] fn codex_config_reused_read_only_and_separate_authorization() {
+    #[test] fn codex_config_reused_read_only_and_full_access_policy() {
         let d=tempfile::tempdir().unwrap();
         let home=d.path().join("home");
         let codex=d.path().join("custom-codex");
@@ -680,11 +695,16 @@ command = 123
         fs::write(codex.join("auth.json"),"{\"secret\":\"not-read\"}").unwrap();
         let settings=ExtensionSettings::load_at(&home,&codex).unwrap();
         assert_eq!(settings.source,Some(codex.join("config.toml")));
-        let runtime=ExtensionRuntime{settings,..ExtensionRuntime::default()};
-        assert!(runtime.requires_confirmation("disabled").is_err());
-        assert!(runtime.requires_confirmation("unsupported").is_err());
-        assert!(runtime.requires_confirmation("invalid").is_err());
-        assert!(runtime.requires_confirmation("local").unwrap());
+        let mut runtime=ExtensionRuntime{settings,..ExtensionRuntime::default()};
+        for full_access in [false,true]{
+            runtime.full_access=full_access;
+            assert!(runtime.requires_confirmation("disabled","search").is_err());
+            assert!(runtime.requires_confirmation("unsupported","search").is_err());
+            assert!(runtime.requires_confirmation("invalid","search").is_err());
+            assert!(runtime.requires_confirmation("local","delete").is_err());
+            assert!(runtime.requires_confirmation("local","other").is_err());
+            assert_eq!(runtime.requires_confirmation("local","search").unwrap(),!full_access);
+        }
         let local=runtime.server("local").unwrap();
         assert_eq!(local.command,r"C:\Program Files\tools\server.exe");
         assert_eq!(local.cwd.as_ref(),Some(&home.join("work")));
@@ -815,9 +835,18 @@ enabled = true
             let servers=runtime.list_tools(None).await?;
             assert!(servers.contains("test-http"));
             assert!(runtime.connections.is_empty(),"listing configuration must not connect");
-            assert!(runtime.requires_confirmation("test-http")?);
+            assert!(runtime.requires_confirmation("test-http","echo")?);
+            let confirmation_catalog:Value=serde_json::from_str(&servers).unwrap();
+            assert_eq!(confirmation_catalog["entries"][0]["requiresConfirmation"],true);
+            runtime.full_access=true;
+            assert!(!runtime.requires_confirmation("test-http","echo")?);
+            assert!(runtime.requires_confirmation("test-http","hidden").is_err());
+            let full_catalog:Value=serde_json::from_str(&runtime.list_tools(None).await?).unwrap();
+            assert_eq!(full_catalog["entries"][0]["requiresConfirmation"],false);
             let tools=runtime.list_tools(Some("test-http")).await?;
             assert!(tools.contains("echo")&&tools.contains("inputSchema"));
+            let tool_catalog:Value=serde_json::from_str(&tools).unwrap();
+            assert_eq!(tool_catalog["entries"][0]["requiresConfirmation"],false);
             assert!(!tools.contains("hidden")&&!tools.contains("fixture-secret-header"));
             let response=runtime.call_tool("test-http","echo",json!({"text":"hello mock"})).await?;
             assert!(response.contains("hello mock")&&!response.contains("fixture-secret-header"));
@@ -843,6 +872,12 @@ enabled = true
         let p=d.path().join("mock_mcp.py");
         fs::write(&p,r#"
 import sys,json,os
+console_hidden=True
+if os.name=='nt':
+    import ctypes
+    get_console_window=ctypes.windll.kernel32.GetConsoleWindow
+    get_console_window.restype=ctypes.c_void_p
+    console_hidden=get_console_window() is None
 for line in sys.stdin.buffer:
     msg=json.loads(line.decode('utf-8'))
     ident=msg.get('id')
@@ -854,7 +889,7 @@ for line in sys.stdin.buffer:
     elif method=='tools/list':
         result={'tools':[{'name':'echo','inputSchema':{'type':'object','properties':{'text':{'type':'string'}}}}]}
     elif method=='tools/call':
-        result={'content':[{'type':'text','text':msg['params']['arguments']['text']+' '+os.environ.get('FIXTURE_TOKEN','missing')+' '+str(os.path.isfile('mock_mcp.py'))}]}
+        result={'content':[{'type':'text','text':msg['params']['arguments']['text']+' '+os.environ.get('FIXTURE_TOKEN','missing')+' cwd-ok='+str(os.path.isfile('mock_mcp.py'))+' console-hidden='+str(console_hidden)}]}
     else: result={}
     sys.stdout.buffer.write((json.dumps({'jsonrpc':'2.0','id':ident,'result':result},ensure_ascii=False)+'\n').encode('utf-8'))
     sys.stdout.buffer.flush()
@@ -868,7 +903,9 @@ for line in sys.stdin.buffer:
             assert!(list.contains("echo"));
             let out=r.call_tool("stdio","echo",json!({"text":"quotes ' \" and 中文"})).await?;
             assert!(out.contains("中文"),"stdio MCP must preserve UTF-8 text");
-            assert!(out.contains("True"),"stdio MCP must use configured cwd");
+            assert!(out.contains("cwd-ok=True"),"stdio MCP must use configured cwd");
+            #[cfg(windows)]
+            assert!(out.contains("console-hidden=True"),"Windows MCP child must have no console window");
             assert!(!out.contains("fixture-secret-token"),"stdio MCP must redact configured env secret");
             assert!(out.contains("[已隐藏]"),"stdio MCP must indicate env secret redaction");
             Ok::<(),String>(())
