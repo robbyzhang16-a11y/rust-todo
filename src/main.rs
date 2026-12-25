@@ -3,6 +3,10 @@ mod model;
 mod updater;
 mod notes;
 mod chat;
+mod terminal;
+mod workspace;
+mod extensions;
+use workspace::RightWorkspace;
 use chat::{ChatPanel,ToolOp};
 use notes::NoteWorkspace;
 use model::*;
@@ -69,7 +73,7 @@ impl Draft{
 enum Module { Todo, Note }
 const NAV_WIDTH:f32=132.;
 struct TodoApp {
- module:Module, notes:NoteWorkspace, chat:ChatPanel,
+ module:Module, notes:NoteWorkspace, chat:ChatPanel, right:RightWorkspace,
  db:Database, path:PathBuf, draft:Option<Draft>, view:View, status_filter:StatusFilter, priority_filter:Option<Priority>, sort:Sort, message:String, load_failed:bool, is_error:bool, confirm_delete:bool, preview:bool, quick_add:String, quick_open:bool, font_ok:bool, updates:updater::UpdateUi
 }
 impl TodoApp {
@@ -79,7 +83,8 @@ impl TodoApp {
     let path=data_path();let (db,message,load_failed)=match Database::load(&path){Ok(db)=>(db,"本地存储 · 已就绪".into(),false),Err(e)=>(Database::default(),e,true)};
     let notes=NoteWorkspace::load(path.with_file_name("notes.json"));
     let chat=ChatPanel::load(path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
-    Self{module:Module::Todo,notes,chat,db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok,updates}
+    let right=RightWorkspace::load(path.parent().unwrap_or(std::path::Path::new(".")));
+    Self{module:Module::Todo,notes,chat,right,db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message,load_failed,is_error:load_failed,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok,updates}
  }
  fn error(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=true}
  fn okay(&mut self,msg:impl Into<String>){self.message=msg.into();self.is_error=false}
@@ -108,7 +113,8 @@ impl TodoApp {
           if response.clicked(){selected=Some(module);}
         }
         ui.with_layout(Layout::bottom_up(Align::Min),|ui|{
-           if chip(ui,"AI Chat",ui.available_width(),self.chat.visible,34.).clicked(){self.chat.visible=!self.chat.visible;}
+           if chip(ui,"设置",ui.available_width(),false,34.).clicked(){self.right.open_settings(&mut self.chat);}
+           if chip(ui,"AI Chat / Bash",ui.available_width(),self.chat.visible,34.).clicked(){self.chat.visible=!self.chat.visible;}
         });
       });
     if let Some(module)=selected{self.switch_module(module);}
@@ -159,6 +165,7 @@ impl TodoApp {
  fn agent_tool(&mut self,op:ToolOp)->Result<serde_json::Value,String>{
     use serde_json::json;
     match op{
+       ToolOp::ApproveMcp{..}=>Ok(json!({"approved":true})),
        ToolOp::ListNotes{query}=>self.notes.agent_list(&query),
        ToolOp::ReadNote{id}=>self.notes.agent_read(id),
        ToolOp::WriteNote{id,title,body}=>self.notes.agent_write(id,title,body),
@@ -550,13 +557,16 @@ impl eframe::App for TodoApp{
    if ctx.input(|i|i.key_pressed(egui::Key::S)&&i.modifiers.ctrl){match self.module{Module::Todo=>{self.save_draft();},Module::Note=>{self.notes.flush();}}}
    self.chat.poll();
    self.navigation(ctx);
-   self.chat.show(ctx);
+   self.right.show(ctx,&mut self.chat);
    if let Some(id)=self.chat.take_open_task(){if self.db.tasks.iter().any(|t|t.id==id){self.switch_module(Module::Todo);if self.module==Module::Todo{self.open(id);}}}
-   match self.module {
+   if self.right.is_expanded(){egui::CentralPanel::default().show(ctx,|_|{});}
+   else {match self.module {
       Module::Todo=>{let _=self.detail(ctx);self.main_panel(ctx,now);},
       Module::Note=>self.notes.show(ctx),
-   }
-   if let Some(excerpt)=self.notes.take_ai_excerpt(){self.chat.add_note_context(excerpt);ctx.request_repaint();}
+   }}
+   if let Some(excerpt)=self.notes.take_ai_excerpt(){self.right.open_ai(&mut self.chat);self.chat.add_note_context(excerpt);ctx.request_repaint();}
+   if let Some(command)=self.notes.take_bash_command(){self.right.run_selection(command,&mut self.chat,ctx);}
+   self.right.settings_dialog(ctx,&mut self.chat);
    self.auto_save_at(ctx,Instant::now());
    self.notes.auto_save(ctx,Instant::now());
    for request in self.chat.take_ready(){let result=self.agent_tool(request.op.clone());request.finish(result);}
@@ -564,7 +574,7 @@ impl eframe::App for TodoApp{
       ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
    }
    // An update must not close over an invalid draft, active editor, quick-add text, or deletion dialog.
-   let can_restart=!self.draft.as_ref().is_some_and(Draft::dirty)&&self.quick_add.trim().is_empty()&&!self.confirm_delete&&self.chat.can_restart()&&self.notes.can_restart()&&!ctx.wants_keyboard_input();
+   let can_restart=!self.draft.as_ref().is_some_and(Draft::dirty)&&self.quick_add.trim().is_empty()&&!self.confirm_delete&&self.chat.can_restart()&&self.right.can_restart()&&self.notes.can_restart()&&!ctx.wants_keyboard_input();
    self.updates.poll(ctx,can_restart);
 
    if self.confirm_delete {egui::Window::new("确认删除").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{ui.label("确定删除此任务？此操作不能撤销。");ui.horizontal(|ui|{if ui.button("取消").clicked(){self.confirm_delete=false}if ui.button(RichText::new("删除").color(RED)).clicked(){self.delete()}});});}
@@ -601,7 +611,7 @@ mod visual_tests {
  fn split_defaults_to_sixty_forty_and_drag_changes_width(){
    let ctx=Context::default();configure(&ctx);
    let mut db=Database::default();let mut task=Task::blank();task.title="拖拽测试".into();let _=db.upsert(task).unwrap();
-   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),right:Default::default(),draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    let size=Vec2::new(1440.,900.);
    let mut frame=|events:Vec<egui::Event>|{
        let mut rect=None;
@@ -639,12 +649,12 @@ mod visual_tests {
  fn global_chat_and_todo_render_at_minimum_window() {
     let ctx=Context::default();configure(&ctx);
     let mut db=Database::default();let mut task=Task::blank();task.title="任务示例".into();db.upsert(task).unwrap();
-    let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+    let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),right:Default::default(),draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
     for size in [Vec2::new(1127.,650.),Vec2::new(1500.,860.)]{
        for module in [Module::Todo,Module::Note]{
          app.module=module;
          let output=ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()},|ctx|{
-            app.navigation(ctx);app.chat.show(ctx);
+            app.navigation(ctx);app.right.show(ctx,&mut app.chat);
             if module==Module::Todo{app.detail(ctx);app.main_panel(ctx,Local::now());}else{app.notes.show(ctx);}
          });
          fn found(s:&egui::Shape,t:&str)->bool{match s{egui::Shape::Text(v)=>v.galley.text()==t,egui::Shape::Vec(v)=>v.iter().any(|s|found(s,t)),_=>false}}
@@ -661,7 +671,7 @@ mod visual_tests {
    let mut db=Database::default();
    for status in Status::ALL { let mut t=Task::blank();t.title=format!("{}任务示例",status.label());t.assignee="张三".into();t.description="**描述**".into();t.status=status;db.upsert(t).unwrap(); }
    let draft=Some(Draft::new(db.tasks[2].clone()));
-   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),right:Default::default(),db,path:PathBuf::from("unused-test.json"),draft,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    for (size,dpi) in [(Vec2::new(1127.,650.),1.0),(Vec2::new(1360.,860.),1.25),(Vec2::new(1360.,800.),1.5),(Vec2::new(1360.,860.),2.0)] {
      let mut raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),..Default::default()};
      raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpi);
@@ -711,7 +721,7 @@ mod screenshot_test {
        ("提交代码审查",Status::Done,Priority::Medium,Some("2026-12-23")),
        ("确认版本发布",Status::Done,Priority::Low,Some("2026-12-22")),
    ] {let mut t=Task::blank();t.title=title.into();t.assignee=if priority==Priority::High{"张三"}else{"李四"}.into();t.status=status;t.priority=priority;t.due=due.map(str::to_owned);t.description="## 开发事项\n- [x] 定义消息读取接口\n- [ ] 完善认证及异常处理\n- [ ] 编写接口测试\n\n交付前验证接口和手机通知。".into();db.upsert(t).unwrap();}
-   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
+   let mut app=TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),right:Default::default(),draft:Some(Draft::new(db.tasks[0].clone())),db,path:PathBuf::from("unused-test.json"),view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:"本地存储 · 已保存".into(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()};
    app.draft.as_mut().unwrap().task.description.clear();
    app.draft.as_mut().unwrap().original.description.clear();
    let size=Vec2::new(1360.,860.);let mut updates=vec![];let mut final_meshes=vec![];
@@ -803,7 +813,7 @@ mod autosave_tests {
  use super::*;
 
  fn app(path:PathBuf,db:Database)->TodoApp{
-   TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()}
+   TodoApp{module:Module::Todo,notes:NoteWorkspace::empty(PathBuf::from("unused-note-test.json")),chat:ChatPanel::load(PathBuf::from("unused-ai-test")),right:Default::default(),db,path,draft:None,view:View::All,status_filter:StatusFilter::default(),priority_filter:None,sort:Sort::Due,message:String::new(),load_failed:false,is_error:false,confirm_delete:false,preview:false,quick_add:String::new(),quick_open:false,font_ok:true,updates:updater::UpdateUi::default()}
  }
  #[test]
  fn ai_tool_writes_use_current_db_and_preserve_user_edits() {
