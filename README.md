@@ -149,3 +149,10 @@ GitHub Actions 在 Windows runner 上运行 Rust 测试、构建 x64 程序、�
 - 设置直接在主内容区显示，右侧仍保留 AI Chat / Bash。通用与 AI 分类统一入口。
 - Project 移除模板管理，支持任意节点复制及粘贴完整子树（局部属性随同复制，继承值按新位置重新计算；克隆节点独立）。
 - 默认最大化启动 Windows 主窗口。
+
+## v1.6.0
+
+- 一次性完成架构重构：主程序仅负责启动和功能协调，Todo、Note、Project、AI Chat、MCP/Skill、Bash、Workspace、Updater 各自独立。
+- 领域模型、业务控制、持久化、界面与测试按责任放入模块；应用壳不再直接持有 Todo 的数据和编辑状态。
+- 保持 v1.5.0 的界面行为、配置、已有数据文件格式、AI 工具接口与自动更新机制。
+- [架构及目录说明](docs/architecture.md)。

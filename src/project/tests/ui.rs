@@ -1,0 +1,371 @@
+//! Actual egui interactions and narrow-window rendering.
+use super::super::{
+    model::{Target, GLOBAL},
+    ProjectPanel, PropAction,
+};
+use super::{key, props};
+use crate::project::ProjectExcerpt;
+use eframe::egui::{self, Context, Rect, Vec2};
+
+fn find(s: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+    match s {
+        egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.rect.size() * 0.5),
+        egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+        _ => None,
+    }
+}
+fn label(out: &egui::FullOutput, text: &str) -> egui::Pos2 {
+    out.shapes
+        .iter()
+        .find_map(|s| find(&s.shape, text))
+        .unwrap_or_else(|| panic!("missing project label: {text}"))
+}
+#[test]
+fn project_tree_click_ctrl_q_and_inheritance_override_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    panel
+        .agent_write(
+            Some(GLOBAL),
+            None,
+            None,
+            Some(props(&[("Redis 地址", "127.0.0.1")])),
+        )
+        .unwrap();
+    let p = panel
+        .agent_write(None, None, Some("短信平台".into()), None)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let c = panel
+        .agent_write(None, Some(p), Some("测试环境".into()), None)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    panel.select(Target::project(GLOBAL));
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let size = Vec2::new(900., 650.);
+    let mut attached = None;
+    let frame = |panel: &mut ProjectPanel,
+                 events: Vec<egui::Event>,
+                 attached: &mut Option<ProjectExcerpt>,
+                 modifiers: egui::Modifiers| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(e) = panel.show(ui) {
+                        *attached = Some(e);
+                    }
+                });
+            },
+        )
+    };
+    let none = egui::Modifiers::NONE;
+    frame(&mut panel, vec![], &mut attached, none);
+    let out = frame(&mut panel, vec![], &mut attached, none);
+    let pos = label(&out, "测试环境");
+    for pressed in [true, false] {
+        frame(
+            &mut panel,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: none,
+                },
+            ],
+            &mut attached,
+            none,
+        );
+    }
+    assert_eq!(panel.db.selected, c);
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    frame(
+        &mut panel,
+        vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+        &mut attached,
+        ctrl,
+    );
+    let e = attached.take().expect("selected node attached");
+    assert_eq!(e.id, c);
+    assert!(e.text.contains("Redis 地址"));
+    assert_eq!(e.path, "短信平台 / 测试环境");
+    let out = frame(&mut panel, vec![], &mut attached, none);
+    let over = label(&out, "覆盖");
+    for pressed in [true, false] {
+        frame(
+            &mut panel,
+            vec![
+                egui::Event::PointerMoved(over),
+                egui::Event::PointerButton {
+                    pos: over,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: none,
+                },
+            ],
+            &mut attached,
+            none,
+        );
+    }
+    assert_eq!(key(&panel.db, Target::project(c), "Redis 地址").source, c);
+    assert!(panel.draft.is_some());
+    // A focused editor cannot attach the tree selection by accident.
+    frame(&mut panel, vec![], &mut attached, none);
+    frame(
+        &mut panel,
+        vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+        &mut attached,
+        ctrl,
+    );
+    assert!(attached.is_none());
+}
+#[test]
+fn project_view_renders_at_narrow_width_and_has_no_template_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    panel
+        .agent_write(
+            None,
+            None,
+            Some("项目".into()),
+            Some(props(&[("url", "example.local")])),
+        )
+        .unwrap();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    for size in [Vec2::new(310., 600.), Vec2::new(900., 650.)] {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.show(ui);
+                });
+            },
+        );
+        assert!(!ctx.tessellate(out.shapes, out.pixels_per_point).is_empty());
+    }
+    panel.new_project();
+    assert!(panel.dialog.is_some());
+    let draw_dialog = |panel: &mut ProjectPanel| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900., 650.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| panel.show(ui));
+            },
+        )
+    };
+    draw_dialog(&mut panel);
+    let out = draw_dialog(&mut panel);
+    assert!(out
+        .shapes
+        .iter()
+        .any(|s| find(&s.shape, "项目名称").is_some()));
+    assert!(!out
+        .shapes
+        .iter()
+        .any(|s| find(&s.shape, "项目模板").is_some()));
+}
+#[test]
+fn keyboard_copy_paste_tree_only_and_menu_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    let src = panel
+        .agent_write(
+            None,
+            None,
+            Some("源项目".into()),
+            Some(props(&[("K", "v")])),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let child = panel
+        .agent_write(None, Some(src), Some("复制子节点".into()), None)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let dest = panel
+        .agent_write(None, None, Some("目标项目".into()), None)
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let size = Vec2::new(900., 650.);
+    let frame = |panel: &mut ProjectPanel, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| panel.show(ui));
+            },
+        )
+    };
+    let none = egui::Modifiers::NONE;
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let click = |panel: &mut ProjectPanel, pos: egui::Pos2, button| {
+        for pressed in [true, false] {
+            frame(
+                panel,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: none,
+                    },
+                ],
+                none,
+            );
+        }
+    };
+    frame(&mut panel, vec![], none);
+    let out = frame(&mut panel, vec![], none);
+    click(
+        &mut panel,
+        label(&out, "源项目"),
+        egui::PointerButton::Primary,
+    );
+    frame(
+        &mut panel,
+        vec![
+            egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            },
+            egui::Event::Copy,
+        ],
+        ctrl,
+    );
+    assert_eq!(panel.clipboard.as_ref().unwrap().nodes.len(), 2);
+    let out = frame(&mut panel, vec![], none);
+    click(
+        &mut panel,
+        label(&out, "目标项目"),
+        egui::PointerButton::Primary,
+    );
+    frame(
+        &mut panel,
+        vec![egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+        ctrl,
+    );
+    let pasted = panel.db.selected;
+    assert_ne!(pasted, src);
+    assert_eq!(
+        panel.db.node(Target::project(pasted)).unwrap().parent,
+        Some(dest)
+    );
+    assert_eq!(panel.db.descendants(Target::project(pasted)).len(), 2);
+    assert!(panel.db.exists(Target::project(child)));
+    // Normal clipboard event + release must not paste twice; an empty
+    // system clipboard has only a Ctrl+V release in the winit integration.
+    frame(
+        &mut panel,
+        vec![egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+        ctrl,
+    );
+    let out = frame(&mut panel, vec![], none);
+    click(
+        &mut panel,
+        label(&out, "目标项目"),
+        egui::PointerButton::Primary,
+    );
+    let count = panel.db.projects.len();
+    frame(
+        &mut panel,
+        vec![egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+        ctrl,
+    );
+    assert_eq!(panel.db.projects.len(), count + 2);
+    // Text input focus receives Ctrl+V normally; it must not clone any tree nodes.
+    let target = Target::project(pasted);
+    panel.prop_action(target, PropAction::Edit("K".into(), "v".into()));
+    frame(&mut panel, vec![], none);
+    let before = panel.db.projects.len();
+    frame(&mut panel, vec![egui::Event::Paste(" edited".into())], ctrl);
+    assert_eq!(panel.db.projects.len(), before);
+    panel.draft = None;
+    let out = frame(&mut panel, vec![], none);
+    click(
+        &mut panel,
+        label(&out, "公共配置"),
+        egui::PointerButton::Secondary,
+    );
+    let out = frame(&mut panel, vec![], none);
+    click(
+        &mut panel,
+        label(&out, "粘贴为顶级项目"),
+        egui::PointerButton::Primary,
+    );
+    assert_eq!(panel.db.projects.len(), before + 2);
+    assert_eq!(
+        panel
+            .db
+            .node(Target::project(panel.db.selected))
+            .unwrap()
+            .parent,
+        None
+    );
+}

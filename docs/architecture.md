@@ -1,0 +1,36 @@
+# Rust Todo 架构
+
+本次重构保持 v1.5.0 的行为、JSON 数据格式和 AI 工具接口不变。每个功能拥有自己的状态、业务操作和持久化边界；应用壳只负责组合和协调。无需引入额外运行时、数据库或 UI 框架。
+
+## 源码目录及职责
+
+| 目录 | 职责 |
+| --- | --- |
+| src/main.rs | Windows/egui 启动、单实例锁、窗口选项、升级助手入口 |
+| src/app/ | 应用组合、模块导航、主循环和跨模块 AI 工具路由 |
+| src/todo/ | Task 与状态模型、编辑草稿、任务业务服务、JSON 存储、任务工具适配器、列表/详情/日期选择 UI |
+| src/notes/ | 笔记模型、选区、文件存储、工作区控制器、标签与正文 UI |
+| src/project/ | 多级项目注册表模型、继承/复制/粘贴、文件及恢复存储、AI 上下文及工具、树/属性/对话框 UI |
+| src/chat/ | AI 会话控制器、Responses/AgentAI 工具与运行时、历史和草稿、配置与 DPAPI、聊天 UI 与 Markdown |
+| src/extensions/ | 本机 Codex MCP/Skill 配置、连接生命周期、技能发现、安全输出和设置 UI |
+| src/terminal/ | Shell 查找与命令编码、原生 PTY/ConPTY、控制器、Bash UI |
+| src/workspace/ | 右侧 AI/Bash 工作区与主窗口设置、通用配置存储 |
+| src/updater/ | 版本状态机、GitHub 下载与 SHA-256 校验、Windows 安装/回滚/重启助手 |
+| src/storage.rs | 本地路径、单实例文件锁、通用原子草稿存储设施 |
+| src/theme.rs | 共享字体、颜色、控件、Markdown 样式 |
+
+各模块的 mod.rs 是受控入口，内部的数据与实现细节默认不跨模块暴露。测试与相应功能放在一起；实际跨模块回归通过应用壳和功能接口验证。
+
+## 依赖方向
+
+- App 是协调者：TodoApp 持有 TodoWorkspace、NoteWorkspace、ProjectPanel、ChatPanel、RightWorkspace 和 UpdateUi，应用层不再直接拥有 Todo 的任务数据库、草稿和筛选字段。
+- 领域模型与数据校验不依赖 egui、网络或 AI 服务。存储实现负责文件读取、校验、原子写入。
+- UI 根据功能控制器状态显示，通过业务操作修改模型；不绕开存储和校验直接写文件。
+- AI 工具经 app/agent.rs 路由至对应功能的工具适配器；Chat 管理会话，MCP/Skill 通过 extensions API 执行。Bash 独立于 AI 工具。
+- 自动升级由 app/lifecycle.rs 协调各模块保存及中断会话，再调用 updater；Updater 不读取任务/笔记/项目内容。
+
+## 兼容与验证
+
+- 保留原有 tasks.json、notes.json、projects.json、ai-chat.json、ai-settings.json、settings.json 和升级草稿文件格式；不迁移或重写已有数据。
+- 已有测试保留，包括界面实际渲染、项目复制继承、笔记选区、AI 工具及历史、MCP 权限、Bash 与自动升级。
+- 使用 cargo fmt --all -- --check 检查统一格式、cargo test --locked 执行回归；GitHub Windows CI 额外构建安装包、运行 Windows 平台测试，并验证从 v1.5.0 覆盖升级和数据保留。
