@@ -77,6 +77,29 @@ impl NoteDb {
     }
 }
 
+/// A selected range of a logical note, with one-based source (not wrapped-screen) lines.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub struct NoteExcerpt{
+    pub id:u64,pub title:String,pub start_line:usize,pub end_line:usize,pub text:String,
+}
+fn excerpt_for_selection(id:u64,title:&str,body:&str,start:usize,end:usize)->Option<NoteExcerpt>{
+    let (start,end)=(start.min(end),start.max(end));
+    if start==end{return None;}
+    // egui cursor positions are Unicode character offsets, not byte offsets.
+    let mut start_byte=None;let mut end_byte=None;let mut count=0;
+    for (byte,_) in body.char_indices(){
+        if count==start{start_byte=Some(byte);}
+        if count==end{end_byte=Some(byte);break;}
+        count+=1;
+    }
+    let start_byte=start_byte?;let end_byte=end_byte.unwrap_or(body.len());
+    if end_byte<=start_byte{return None;}
+    let selected=&body[start_byte..end_byte];
+    let start_line=body[..start_byte].bytes().filter(|&b|b==b'\n').count()+1;
+    let end_line=start_line+selected.strip_suffix('\n').unwrap_or(selected).bytes().filter(|&b|b==b'\n').count();
+    Some(NoteExcerpt{id,title:title.to_owned(),start_line,end_line,text:selected.to_owned()})
+}
+
 pub struct NoteWorkspace {
     db: NoteDb,
     path: PathBuf,
@@ -89,18 +112,21 @@ pub struct NoteWorkspace {
     rename_tab: Option<u64>,
     rename_focus: bool,
     scroll_active: bool,
+    ai_excerpt: Option<NoteExcerpt>,
+    menu_excerpt:Option<NoteExcerpt>,
 }
 impl NoteWorkspace {
     pub fn load(path: PathBuf) -> Self {
         match NoteDb::load(&path) {
-            Ok(db) => Self { db, path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: true },
-            Err(e) => Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: Some(e), load_failed: true, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: false },
+            Ok(db) => Self { db, path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: true, ai_excerpt:None, menu_excerpt:None },
+            Err(e) => Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: Some(e), load_failed: true, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: false, ai_excerpt:None, menu_excerpt:None },
         }
     }
     #[cfg(test)]
     pub fn empty(path: PathBuf) -> Self {
-        Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: false }
+        Self { db: NoteDb::default(), path, next_save: None, dirty: false, error: None, load_failed: false, confirm_delete: None, focus_body: false, rename_tab: None, rename_focus: false, scroll_active: false, ai_excerpt:None, menu_excerpt:None }
     }
+    pub fn take_ai_excerpt(&mut self)->Option<NoteExcerpt>{self.ai_excerpt.take()}
     fn mark_dirty(&mut self, now: Instant) {
         self.dirty = true;
         self.next_save = Some(now + AUTO_SAVE_DELAY);
@@ -359,9 +385,29 @@ impl NoteWorkspace {
                 let height = (ui.available_height()-8.).max(90.);
                 egui::ScrollArea::vertical().id_salt(("note-body-scroll",id)).auto_shrink([false,false]).max_height(height).show(ui,|ui|{
                     ui.set_min_height(height);
-                    let body = ui.add(TextEdit::multiline(&mut n.body).id_salt(("note-body",id)).font(FontId::proportional(15.)).desired_width(ui.available_width()).desired_rows((height/20.).max(4.) as usize).frame(false).margin(egui::Margin::symmetric(3,5)).hint_text("在这里输入笔记…"));
+                    let edit_id=ui.make_persistent_id(("note-body",id));
+                    // egui TextEdit moves its cursor on any mouse press, including right-click.
+                    // Snapshot the selected character range BEFORE that press, then restore it.
+                    let right_pressed=ui.input(|i|i.pointer.button_pressed(egui::PointerButton::Secondary));
+                    let selection_before=if right_pressed{TextEdit::load_state(ui.ctx(),edit_id).and_then(|st|st.cursor.char_range())}else{None};
+                    let body = ui.add(TextEdit::multiline(&mut n.body).id(edit_id).font(FontId::proportional(15.)).desired_width(ui.available_width()).desired_rows((height/20.).max(4.) as usize).frame(false).margin(egui::Margin::symmetric(3,5)).hint_text("在这里输入笔记…"));
                     if self.focus_body {body.request_focus();self.focus_body=false;}
                     changed |= body.changed();
+                    if right_pressed&&body.hovered(){
+                        self.menu_excerpt=selection_before.and_then(|r|{let [a,b]=r.sorted();excerpt_for_selection(id,n.name(),&n.body,a.index,b.index)});
+                        if self.menu_excerpt.is_some(){if let Some(mut state)=TextEdit::load_state(ui.ctx(),body.id){
+                            state.cursor.set_char_range(selection_before);state.store(ui.ctx(),body.id);
+                        }}
+                    }
+                    body.context_menu(|ui|{
+                        let excerpt=self.menu_excerpt.as_ref().filter(|r|r.id==id);
+                        if ui.add_enabled(excerpt.is_some(),egui::Button::new("添加到 AI")).clicked(){
+                            self.ai_excerpt=excerpt.cloned();ui.close_menu();
+                        }
+                        if let Some(excerpt)=excerpt{
+                            ui.label(RichText::new(format!("第 {}-{} 行",excerpt.start_line,excerpt.end_line)).size(11.).color(MUTED));
+                        }
+                    });
                 });
             });
         });
@@ -395,6 +441,16 @@ fn tab(ui: &mut egui::Ui, title: &str, active: bool, width: f32, closable: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_reference_preserves_unicode_and_logical_lines(){
+        let body="第一行\n第二行🙂\n第三行\n";
+        let e=excerpt_for_selection(3,"会议记录",body,4,9).unwrap();
+        assert_eq!((e.start_line,e.end_line),(2,2));assert_eq!(e.text,"第二行🙂\n");
+        let e=excerpt_for_selection(3,"会议记录",body,10,5).unwrap();
+        assert_eq!((e.start_line,e.end_line),(2,3));assert_eq!(e.text,"二行🙂\n第");
+        assert!(excerpt_for_selection(3,"会议记录",body,2,2).is_none());
+        let e=excerpt_for_selection(4,"CRLF","a\r\nb\r\nc",3,6).unwrap();assert_eq!((e.start_line,e.end_line),(2,2));assert_eq!(e.text,"b\r\n");
+    }
     #[test]
     fn automatic_names_persist_per_day_after_rename_and_delete(){
         let dir=tempfile::tempdir().unwrap();let p=dir.path().join("notes.json");
@@ -492,6 +548,27 @@ mod tests {
         // The title appears in both the open tab and the table row; select the row below the tab bar.
         let row=out.shapes.iter().filter_map(|s|find(&s.shape,"中文标题")).find(|p|p.y>90.).expect("note table row");
         click(&mut ws,row);assert_eq!(ws.db.active,Some(id));assert_eq!(ws.db.tabs,vec![id]);
+    }
+    #[test]
+    fn note_right_click_adds_only_selected_content_with_line_metadata(){
+        let dir=tempfile::tempdir().unwrap();let mut ws=NoteWorkspace::load(dir.path().join("notes.json"));
+        ws.new_note();ws.db.notes[0].title="会议记录".into();ws.db.notes[0].body="第一行\n第二行\n第三行".into();
+        let ctx=Context::default();super::super::configure(&ctx);
+        let size=Vec2::new(1200.,760.);
+        let frame=|ws:&mut NoteWorkspace,events:Vec<egui::Event>|ctx.run(egui::RawInput{screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,size)),events,..Default::default()},|ctx|ws.show(ctx));
+        frame(&mut ws,vec![]);frame(&mut ws,vec![]);
+        let id=ctx.memory(|m|m.focused()).expect("new note body has focus");
+        let mut state=TextEdit::load_state(&ctx,id).unwrap();state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(4),egui::text::CCursor::new(7))));state.store(&ctx,id);
+        let out=frame(&mut ws,vec![]);
+        fn find(s:&egui::Shape,needle:&str)->Option<egui::Pos2>{match s{egui::Shape::Text(t) if t.galley.text().contains(needle)=>Some(t.pos+Vec2::new(20.,18.)),egui::Shape::Vec(v)=>v.iter().find_map(|x|find(x,needle)),_=>None}}
+        let pos=out.shapes.iter().find_map(|s|find(&s.shape,"第一行")).expect("note body text");
+        for pressed in [true,false]{frame(&mut ws,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Secondary,pressed,modifiers:egui::Modifiers::NONE}]);}
+        let out=frame(&mut ws,vec![]);
+        fn menu(s:&egui::Shape)->Option<egui::Pos2>{match s{egui::Shape::Text(t) if t.galley.text()=="添加到 AI"=>Some(t.pos+t.galley.rect.size()*0.5),egui::Shape::Vec(v)=>v.iter().find_map(menu),_=>None}}
+        let click=out.shapes.iter().find_map(|s|menu(&s.shape)).expect("add to AI context menu");
+        for pressed in [true,false]{frame(&mut ws,vec![egui::Event::PointerMoved(click),egui::Event::PointerButton{pos:click,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]);}
+        let excerpt=ws.take_ai_excerpt().expect("selected content attached");
+        assert_eq!(excerpt.title,"会议记录");assert_eq!((excerpt.start_line,excerpt.end_line),(2,2));assert_eq!(excerpt.text,"第二行");
     }
     #[test]
     fn note_pages_render_at_window_minimum_and_regular_size() {

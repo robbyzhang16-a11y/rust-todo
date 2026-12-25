@@ -103,3 +103,13 @@ GitHub Actions 在 Windows runner 上运行 Rust 测试、构建 x64 程序、�
 - 使用 AgentAI 0.7.7。设置支持 OpenAI Chat Completions 兼容 Base URL（如 https://api.openai.com/v1）、API Key 和 Model；需自行提供可用 API，模型服务的计费独立。不要在地址中填写密钥。
 - AgentAI 注册 Todo/Note 业务工具，可查询、读取、创建和修改数据；写入时展示具体修改并由用户确认。不存在任意文件或命令执行工具。
 - 配置与对话保存在同一 RustTodo 本地数据目录的 ai-settings.json 和 ai-chat.json；Windows DPAPI 保护 API Key。对话和工具结果留存于本地，但使用 Agent 时相关内容会发送给配置的模型服务。切换端点或模型后须新建会话以避免跨服务发送历史。
+
+## v1.2.1
+
+- AI 接口切换为 OpenAI Responses API（POST /v1/responses），Base URL 接受 API 基础地址或完整 /responses 地址。
+- 模型设置中可编辑系统提示语并恢复默认；保存设置后生效，旧配置自动补默认提示语。
+- Enter 发送，Shift+Enter 换行，输入法选词不会触发发送。
+- AI 回复使用 CommonMark/GFM 渲染标题、表格、引用、代码块、列表等，宽表格可横向滚动；不会自动加载本地或网络图片。Note 正文仍为纯文本。
+- 笔记选中内容后右键「添加到 AI」，引用标签带笔记名称、ID、逻辑行号及原文，用户可移除或确认发送，不会自动发出请求。
+- Full Access 默认开启，允许已注册的 Todo/Note 查询、创建、修改工具直接执行；可在设置关闭，恢复写入确认。未授予系统文件或命令执行权限。
+- 聊天面板紧凑布局、无发送者标签、合并工具状态、固定底部输入框和模型/权限/发送或停止按钮。

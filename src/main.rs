@@ -554,6 +554,7 @@ impl eframe::App for TodoApp{
       Module::Todo=>{let _=self.detail(ctx);self.main_panel(ctx,now);},
       Module::Note=>self.notes.show(ctx),
    }
+   if let Some(excerpt)=self.notes.take_ai_excerpt(){self.chat.add_note_context(excerpt);ctx.request_repaint();}
    self.auto_save_at(ctx,Instant::now());
    self.notes.auto_save(ctx,Instant::now());
    for request in self.chat.take_ready(){let result=self.agent_tool(request.op.clone());request.finish(result);}
