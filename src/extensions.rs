@@ -843,8 +843,8 @@ enabled = true
         let p=d.path().join("mock_mcp.py");
         fs::write(&p,r#"
 import sys,json,os
-for line in sys.stdin:
-    msg=json.loads(line)
+for line in sys.stdin.buffer:
+    msg=json.loads(line.decode('utf-8'))
     ident=msg.get('id')
     if ident is None:
         continue
@@ -856,7 +856,8 @@ for line in sys.stdin:
     elif method=='tools/call':
         result={'content':[{'type':'text','text':msg['params']['arguments']['text']+' '+os.environ.get('FIXTURE_TOKEN','missing')+' '+str(os.path.isfile('mock_mcp.py'))}]}
     else: result={}
-    print(json.dumps({'jsonrpc':'2.0','id':ident,'result':result}),flush=True)
+    sys.stdout.buffer.write((json.dumps({'jsonrpc':'2.0','id':ident,'result':result},ensure_ascii=False)+'\n').encode('utf-8'))
+    sys.stdout.buffer.flush()
 "#).unwrap();
         let cwd=serde_json::to_string(&d.path().display().to_string()).unwrap();
         let script=serde_json::to_string(&p.display().to_string()).unwrap();
@@ -866,7 +867,10 @@ for line in sys.stdin:
             let list=r.list_tools(Some("stdio")).await?;
             assert!(list.contains("echo"));
             let out=r.call_tool("stdio","echo",json!({"text":"quotes ' \" and 中文"})).await?;
-            assert!(out.contains("中文")&&out.contains("True")&&!out.contains("fixture-secret-token")&&out.contains("[已隐藏]"));
+            assert!(out.contains("中文"),"stdio MCP must preserve UTF-8 text");
+            assert!(out.contains("True"),"stdio MCP must use configured cwd");
+            assert!(!out.contains("fixture-secret-token"),"stdio MCP must redact configured env secret");
+            assert!(out.contains("[已隐藏]"),"stdio MCP must indicate env secret redaction");
             Ok::<(),String>(())
         }.await;
         r.shutdown().await;
