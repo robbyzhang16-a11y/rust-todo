@@ -333,6 +333,20 @@ impl ChatPanel {
             || self.drafts.values().any(SessionDraft::has_content)
     }
     pub(super) fn persist_chat_for_restart(&mut self) -> bool {
+        // No speculative history writes while the background loader owns
+        // the original snapshot. Clean startup/restart can simply leave
+        // the original bytes untouched; typed drafts remain in memory until
+        // the background merge has completed and can be saved safely.
+        if !self.poll_startup() {
+            if self.startup_is_pristine() {
+                return true;
+            }
+            self.message = super::startup::LOADING_SAVE.into();
+            return false;
+        }
+        if self.startup_is_pristine() {
+            return true;
+        }
         if !self.log_error {
             return self.save_log();
         }
@@ -360,7 +374,7 @@ impl ChatPanel {
         }
     }
     pub(super) fn save_log(&mut self) -> bool {
-        if self.log_error {
+        if self.log_error || self.history_loading() {
             return false;
         }
         // Use borrowed sessions to avoid cloning every past conversation on each save.
@@ -416,6 +430,7 @@ impl ChatPanel {
         };
         match atomic_json(&self.dir.join("ai-chat.json"), &history) {
             Ok(()) => {
+                self.untouched_startup = false;
                 self.log_save_failed = false;
                 self.persisted_drafts = persisted_drafts;
                 self.checkpoint_dirty = false;
@@ -449,7 +464,7 @@ impl ChatPanel {
         self.next_cleanup_at = now.saturating_add(60);
         // Do not mutate any history during a worker run; keep the current session even
         // if its inactivity exceeds the limit. Unsaved drafts also remain accessible.
-        if self.busy() || self.log_error || self.settings_load_failed {
+        if self.busy() || self.log_error || self.settings_load_failed || self.history_loading() {
             return;
         }
         let cutoff = now.saturating_sub(i64::from(self.settings.history_days) * 86400);
@@ -466,7 +481,7 @@ impl ChatPanel {
         }
     }
     pub(super) fn switch_to(&mut self, id: u64) {
-        if self.busy() || self.log_error || id == self.active_id {
+        if self.history_loading() || self.busy() || self.log_error || id == self.active_id {
             return;
         }
         let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
@@ -476,6 +491,10 @@ impl ChatPanel {
         self.activate(chosen);
     }
     pub(super) fn new_session(&mut self) {
+        if self.history_loading() {
+            self.focus_input = true;
+            return;
+        }
         if self.busy() || self.log_error {
             return;
         }
@@ -501,6 +520,8 @@ impl ChatPanel {
         self.activate(new);
     }
     fn activate(&mut self, chosen: ChatSession) {
+        self.startup_send = None;
+        self.untouched_startup = false;
         self.recall.restore(&mut self.input);
         self.editing = None;
         let old = ChatSession {

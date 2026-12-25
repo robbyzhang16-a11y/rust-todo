@@ -17,7 +17,7 @@ pub(super) enum Transport {
     Stdio,
     Http,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Server {
     pub(super) name: String,
     pub(super) enabled: bool,

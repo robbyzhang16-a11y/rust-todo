@@ -4,6 +4,7 @@ mod agent;
 mod composer;
 mod config;
 mod history;
+mod startup;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -64,6 +65,11 @@ pub struct ChatPanel {
     checkpoint_dirty: bool,
     checkpoint_draft: SessionDraft,
 
+    // Until the asynchronous history snapshot is adopted, the new composer
+    // is editable but no history writes or sends may use its provisional ID.
+    startup_history: Option<mpsc::Receiver<history::LoadedHistory>>,
+    startup_send: Option<startup::PendingSend>,
+    untouched_startup: bool,
     active_id: u64,
     last_activity: i64,
     next_id: u64,
@@ -79,7 +85,20 @@ pub struct ChatPanel {
     open_task: Option<u64>,
 }
 impl ChatPanel {
+    #[cfg(test)]
     pub fn load(dir: PathBuf) -> Self {
+        let loaded = history::load_sessions(&dir);
+        let recovered_run = loaded.recovered_run;
+        let mut panel = Self::from_history(dir, loaded);
+        if recovered_run {
+            panel.message = "已恢复上次中断的会话；未发送的插入消息已放回输入框。".into();
+            panel.save_log();
+        }
+        panel.cleanup_history(now_seconds());
+        panel
+    }
+
+    fn from_history(dir: PathBuf, loaded: history::LoadedHistory) -> Self {
         let config::LoadedConfig {
             settings,
             setting_draft,
@@ -95,8 +114,8 @@ impl ChatPanel {
             log_error,
             persisted_drafts,
             corrupt_draft_recovery_failed,
-            recovered_run,
-        } = history::load_sessions(&dir);
+            recovered_run: _,
+        } = loaded;
         let mut message = if log_error {
             "AI 会话读取失败，为保护原文件，本次不会覆盖。".into()
         } else {
@@ -111,7 +130,7 @@ impl ChatPanel {
         }
         let settings_request = setting_draft.is_some();
         let focus_input = current.has_content();
-        let mut panel = Self {
+        let panel = Self {
             visible: true,
             dir,
             settings,
@@ -143,6 +162,9 @@ impl ChatPanel {
             checkpoint_dirty: false,
             checkpoint_draft: SessionDraft::default(),
 
+            startup_history: None,
+            startup_send: None,
+            untouched_startup: false,
             active_id: active.id,
             last_activity: active.last_activity,
             next_id,
@@ -189,11 +211,6 @@ impl ChatPanel {
                 &[&panel.settings.api_key],
             );
         }
-        if recovered_run {
-            panel.message = "已恢复上次中断的会话；未发送的插入消息已放回输入框。".into();
-            panel.save_log();
-        }
-        panel.cleanup_history(now_seconds());
         panel
     }
     pub fn add_note_context(&mut self, excerpt: crate::notes::NoteExcerpt) {
@@ -213,6 +230,7 @@ impl ChatPanel {
         }
     }
     pub fn request_close(&mut self) -> bool {
+        self.startup_send = None;
         if self.busy() {
             self.cancel_run();
             return false;
@@ -228,6 +246,7 @@ impl ChatPanel {
     /// preserve text/protocol progress and unsent session drafts, then atomically
     /// save history and encrypted incomplete settings for the new process.
     pub fn prepare_update_restart(&mut self) -> bool {
+        self.startup_send = None;
         self.interrupt_for_update();
         // Ensure both history and editor inputs survive, even if starting the
         // helper fails and the user continues using this process.

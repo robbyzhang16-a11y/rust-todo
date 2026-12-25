@@ -337,6 +337,7 @@ impl ChatPanel {
         std::mem::take(&mut self.ready)
     }
     pub fn poll(&mut self) {
+        self.poll_startup();
         let now = now_seconds();
         if now >= self.next_cleanup_at {
             if !self.busy() && self.log_save_failed {

@@ -46,7 +46,7 @@ fn window_options() -> eframe::NativeOptions {
     }
 }
 fn main() -> eframe::Result<()> {
-    if updater::handle_command_line() {
+    if extensions::handle_command_line() || updater::handle_command_line() {
         return Ok(());
     }
     let _instance_lock = match lock_instance(&data_path()) {

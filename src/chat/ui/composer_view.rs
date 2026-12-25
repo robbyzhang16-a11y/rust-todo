@@ -18,6 +18,16 @@ impl ChatPanel {
                 chat_column(ui, |ui| {
                     self.show_approval(ui);
                     self.show_error(ui);
+                    if self.history_loading() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(if self.startup_send.is_some() {
+                                "历史加载完成后发送；修改输入将取消排队"
+                            } else {
+                                "后台读取历史会话，可以先输入消息"
+                            }).size(11.).color(MUTED));
+                        });
+                    }
                     let busy = self.busy();
                     if busy {
                         ui.horizontal_wrapped(|ui| {

@@ -1,6 +1,6 @@
 //! Per-agent-run extension coordinator and Full Access policy.
 use super::config::{ExtensionSettings, Server};
-use super::mcp::Connection;
+use super::isolation::IsolatedConnection as Connection;
 use super::output::bounded_json;
 use super::skills::{skill_catalog, Skill};
 use serde_json::{json, Value};
@@ -55,12 +55,8 @@ impl ExtensionRuntime {
     async fn connect(&mut self, name: &str) -> Result<&mut Connection, String> {
         if !self.connections.contains_key(name) {
             let config = self.server(name)?.clone();
-            let conn = tokio::time::timeout(
-                config.startup_timeout.unwrap_or(CONNECT_TIMEOUT),
-                Connection::open(&config),
-            )
-            .await
-            .map_err(|_| format!("MCP {name}：连接超时"))??;
+            let conn = Connection::open(&config, config.startup_timeout.unwrap_or(CONNECT_TIMEOUT))
+                .await?;
             self.connections.insert(name.into(), conn);
         }
         self.connections
@@ -74,7 +70,7 @@ impl ExtensionRuntime {
         let needs_confirmation = !self.full_access;
         if let Some(server) = server.filter(|s| !s.is_empty()) {
             let conn = self.connect(server).await?;
-            return Ok(conn.catalog(needs_confirmation));
+            return conn.catalog(needs_confirmation).await;
         }
         // Return enabled server IDs first. A particular server is started only
         // when the model asks to discover/use it, not when listing configuration.
@@ -106,7 +102,7 @@ impl ExtensionRuntime {
         }
         let timeout = config.tool_timeout.unwrap_or(CALL_TIMEOUT);
         let conn = self.connect(server).await?;
-        conn.call_tool(server, tool, args, timeout).await
+        conn.call_tool(tool, args, timeout).await
     }
     pub fn list_skills(&mut self) -> Result<String, String> {
         if let Some(e) = &self.config_error {

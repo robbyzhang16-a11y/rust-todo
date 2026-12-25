@@ -37,13 +37,15 @@ impl ChatPanel {
         self.history_toolbar(ui);
         ui.add_space(3.);
         self.show_composer(ui, ctx);
+        self.dispatch_startup_send(ctx);
         self.show_transcript(ui, ctx);
     }
 
     fn history_toolbar(&mut self, ui: &mut egui::Ui) {
         let mut choice = None;
         let title = session_title(&self.log);
-        let enabled = !self.busy() && !self.log_error;
+        let loading = self.history_loading();
+        let enabled = !loading && !self.busy() && !self.log_error;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
             ui.add_enabled_ui(enabled, |ui| {
@@ -51,7 +53,14 @@ impl ChatPanel {
                     .width((ui.available_width() - 106.).clamp(76., 255.))
                     .truncate()
                     .icon(chevron)
-                    .selected_text(RichText::new(abbrev(&title, 24)).size(12.5))
+                    .selected_text(
+                        RichText::new(if loading {
+                            "新对话 · 历史加载中".into()
+                        } else {
+                            abbrev(&title, 24)
+                        })
+                        .size(12.5),
+                    )
                     .show_ui(ui, |ui| {
                         ui.label(RichText::new("历史会话").size(11.).color(MUTED));
                         ui.selectable_label(
@@ -67,6 +76,15 @@ impl ChatPanel {
                             .show(ui, |ui| {
                                 for session in sessions {
                                     let title = session_title(&session.log);
+                                    let title = if self
+                                        .drafts
+                                        .get(&session.id)
+                                        .is_some_and(|d| d.has_content())
+                                    {
+                                        format!("{title}（有草稿）")
+                                    } else {
+                                        title
+                                    };
                                     if ui
                                         .selectable_label(
                                             false,

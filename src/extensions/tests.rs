@@ -410,7 +410,7 @@ async fn stdio_roundtrip() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("mock_mcp.py");
     fs::write(&p,r#"
-import sys,json,os
+import sys,json,os,time
 console_hidden=True
 if os.name=='nt':
     import ctypes
@@ -428,14 +428,16 @@ for line in sys.stdin.buffer:
     elif method=='tools/list':
         result={'tools':[{'name':'echo','inputSchema':{'type':'object','properties':{'text':{'type':'string'}}}}]}
     elif method=='tools/call':
-        result={'content':[{'type':'text','text':msg['params']['arguments']['text']+' '+os.environ.get('FIXTURE_TOKEN','missing')+' cwd-ok='+str(os.path.isfile('mock_mcp.py'))+' console-hidden='+str(console_hidden)}]}
+        if msg['params']['arguments']['text']=='stall-fixture':
+            time.sleep(30)
+        result={'content':[{'type':'text','text':msg['params']['arguments']['text']+' '+os.environ.get('FIXTURE_TOKEN','missing')+' cwd-ok='+str(os.path.isfile('mock_mcp.py'))+' console-hidden='+str(console_hidden)+' internal-token-hidden='+str(not os.environ.get('RUST_TODO_PRIVATE_WORKER_TOKEN'))}]}
     else: result={}
     sys.stdout.buffer.write((json.dumps({'jsonrpc':'2.0','id':ident,'result':result},ensure_ascii=False)+'\n').encode('utf-8'))
     sys.stdout.buffer.flush()
 "#).unwrap();
     let cwd = serde_json::to_string(&d.path().display().to_string()).unwrap();
     let script = serde_json::to_string(&p.display().to_string()).unwrap();
-    fs::write(d.path().join("config.toml"),format!("[mcp_servers.stdio]\ncommand = \"{python}\"\nargs = [\"-u\",{script}]\ncwd = {cwd}\nenv = {{ FIXTURE_TOKEN = \"fixture-secret-token\" }}\n")).unwrap();
+    fs::write(d.path().join("config.toml"),format!("[mcp_servers.stdio]\ncommand = \"{python}\"\nargs = [\"-u\",{script}]\ncwd = {cwd}\nenv = {{ FIXTURE_TOKEN = \"fixture-secret-token\" }}\nenv_vars = [\"RUST_TODO_PRIVATE_WORKER_TOKEN\", \"RUST_TODO_PRIVATE_WORKER_PORT\"]\ntool_timeout_sec = 1\n")).unwrap();
     let mut r = ExtensionRuntime {
         settings: ExtensionSettings::load_at(d.path(), d.path()).unwrap(),
         ..ExtensionRuntime::default()
@@ -457,12 +459,36 @@ for line in sys.stdin.buffer:
             "Windows MCP child must have no console window"
         );
         assert!(
+            out.contains("internal-token-hidden=True"),
+            "worker token must not reach MCP child"
+        );
+        assert!(
             !out.contains("fixture-secret-token"),
             "stdio MCP must redact configured env secret"
         );
         assert!(
             out.contains("[已隐藏]"),
             "stdio MCP must indicate env secret redaction"
+        );
+        let start = std::time::Instant::now();
+        let timeout = r
+            .call_tool("stdio", "echo", json!({"text":"stall-fixture"}))
+            .await
+            .unwrap_err();
+        assert!(
+            timeout.contains("操作可能已经") && timeout.contains("隔离进程"),
+            "{timeout}"
+        );
+        // A remote timeout can still have side effects. Retire the worker;
+        // the next invocation must not spawn/replay against the same server.
+        let retry = r
+            .call_tool("stdio", "echo", json!({"text":"must not run"}))
+            .await
+            .unwrap_err();
+        assert!(retry.contains("已经中断"), "{retry}");
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "blocked child was not stopped"
         );
         Ok::<(), String>(())
     }

@@ -50,8 +50,20 @@ const BASE_ENV: &[&str] = &[
 ];
 
 fn env_value(name: &str) -> Result<String, String> {
+    if super::isolation::is_internal_env(name) {
+        return Err("MCP 不允许引用内部工作进程环境变量".into());
+    }
     std::env::var(name).map_err(|_| format!("缺少已配置的环境变量 {name}"))
 }
+pub(super) enum CallFailure {
+    // The request was rejected before sending, or the MCP service returned a
+    // well-formed tool error. The transport still has a valid message boundary.
+    Rejected(String),
+    // A transport error/timeout after submission may have executed remotely.
+    // The parent must retire this worker for the remainder of the agent run.
+    Uncertain(String),
+}
+
 pub(super) struct Connection {
     service: RunningService<RoleClient, ()>,
     tools: BTreeMap<String, Value>,
@@ -77,6 +89,9 @@ impl Connection {
                     }
                 }
                 for (name, value) in &server.env {
+                    if super::isolation::is_internal_env(name) {
+                        continue;
+                    }
                     cmd.env(name, value);
                     secrets.push(value.clone());
                 }
@@ -112,10 +127,11 @@ impl Connection {
                         }
                     }
                 }
-                // rmcp adds a JobObject wrapper on Windows for process-tree
-                // cleanup. A raw Command::creation_flags value is overwritten
-                // when that wrapper suspends/resumes the process. Register the
-                // CreationFlags wrapper instead; process-wrap merges the flags.
+                // This connection lives exclusively inside the isolated MCP
+                // worker. Its parent already owns the whole process tree in a
+                // Windows kill-on-close job or Unix process group; do not
+                // create a second job or move the server to a separate group.
+                // Preserve hidden-window startup for the real server.
                 #[cfg(windows)]
                 let cmd = {
                     use rmcp::transport::child_process::process_wrap::tokio::{
@@ -126,6 +142,7 @@ impl Connection {
                     wrapped
                 };
                 let (transport, _) = TokioChildProcess::builder(cmd)
+                    .process_tree_cleanup(false)
                     .stderr(Stdio::null())
                     .max_line_length(256 * 1024)
                     .spawn()
@@ -299,15 +316,19 @@ impl Connection {
         tool: &str,
         args: serde_json::Map<String, Value>,
         timeout: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<String, CallFailure> {
         if !self.tools.contains_key(tool) {
-            return Err("未找到已发现的 MCP 工具".into());
+            return Err(CallFailure::Rejected("未找到已发现的 MCP 工具".into()));
         }
         let request = CallToolRequestParams::new(tool.to_owned()).with_arguments(args);
         let result = tokio::time::timeout(timeout, self.service.call_tool(request))
             .await
-            .map_err(|_| "MCP 工具调用超时；操作可能已经在服务端执行，请勿自动重试")?
-            .map_err(|_| "MCP 工具调用失败；请检查服务状态")?;
+            .map_err(|_| {
+                CallFailure::Uncertain(
+                    "MCP 工具调用超时；操作可能已经在服务端执行，请勿自动重试".into(),
+                )
+            })?
+            .map_err(|_| CallFailure::Uncertain("MCP 工具调用通信失败；操作状态未知".into()))?;
         // Aggregate the original (wire-bounded) response before credential matching.
         // Per-block clipping could cut through a token; aggregating already
         // expanded blocks before the final cap also allowed high peak memory.
@@ -349,7 +370,7 @@ impl Connection {
             self.redactor.text(&raw, OUTPUT_LIMIT)
         };
         if result.is_error == Some(true) {
-            Err(format!("MCP 返回错误：{text}"))
+            Err(CallFailure::Rejected(format!("MCP 返回错误：{text}")))
         } else {
             Ok(format!("[MCP {server}/{tool} · 外部结果]\n{text}"))
         }

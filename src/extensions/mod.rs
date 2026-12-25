@@ -2,12 +2,14 @@
 //! No duplicate extension config or OAuth/session credential retrieval.
 
 mod config;
+mod isolation;
 mod mcp;
 mod output;
 mod runtime;
 mod skills;
 mod ui;
 
+pub(crate) use isolation::handle_command_line;
 pub use runtime::ExtensionRuntime;
 pub use ui::ExtensionPanel;
 

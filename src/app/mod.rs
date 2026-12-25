@@ -27,7 +27,7 @@ impl TodoApp {
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
         let notes = NoteWorkspace::load(path.with_file_name("notes.json"));
-        let chat = ChatPanel::load(folder.clone());
+        let chat = ChatPanel::load_for_startup(folder.clone(), &cc.egui_ctx);
         let right = RightWorkspace::load(&folder);
         let project = ProjectPanel::load(folder);
         let todo = TodoWorkspace::load(path, font_ok);

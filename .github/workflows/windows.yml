@@ -38,6 +38,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed worker entrypoint before GUI
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/rust-todo.exe).Path
+          # Missing private handshake: helper must exit, not start a GUI or
+          # access history. Full authenticated protocol + native abort are
+          # exercised in the Rust regression suite.
+          $worker = Start-Process -FilePath $exe -WindowStyle Hidden -ArgumentList '--mcp-worker' -PassThru
+          if (!$worker.WaitForExit(10000)) {
+            $worker.Kill()
+            throw "Invalid worker launch opened GUI or hung"
+          }
+          if ($worker.ExitCode -ne 0) { throw "Worker entrypoint failed unexpectedly" }
       - uses: actions/upload-artifact@v4
         with:
           name: RustTodo-Windows-UI-Review
@@ -61,7 +74,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = (Resolve-Path target/x86_64-pc-windows-msvc/release/rust-todo.exe).Path
           $output = (Resolve-Path dist).Path
-          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.6.3" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
+          & $nsis /INPUTCHARSET UTF8 "/DAPP_VERSION=1.6.4" "/DAPP_EXE=$exe" "/DOUTPUT_DIR=$output" installer/todo.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path dist/RustTodo-Setup-x64.exe)) { throw "Installer missing" }
       - name: Verify upgrade, icon, shortcut cleanup and uninstall
@@ -70,7 +83,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force prior | Out-Null
-          gh release download v1.6.2 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
+          gh release download v1.6.3 --repo "$env:GITHUB_REPOSITORY" --pattern 'RustTodo-Setup-x64.exe' --dir prior
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $p = Start-Process -FilePath (Resolve-Path prior/RustTodo-Setup-x64.exe) -ArgumentList '/S' -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Previous installer failed" }
@@ -106,7 +119,7 @@ jobs:
           $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
           $bytes = (Get-Item $installer).Length
           $parent = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -Command "Start-Sleep -Seconds 3"' -PassThru
-          $args = '--apply-update {0} "{1}" "{2}" 1.6.3 {3} {4}' -f $parent.Id, (Join-Path $dir 'rust-todo.exe'), $installer, $bytes, $hash
+          $args = '--apply-update {0} "{1}" "{2}" 1.6.4 {3} {4}' -f $parent.Id, (Join-Path $dir 'rust-todo.exe'), $installer, $bytes, $hash
           $p = Start-Process -FilePath $helper -ArgumentList $args -PassThru
           if (!$p.WaitForExit(180000)) { throw "In-app update timed out" }
           if ($p.ExitCode -ne 0) { throw "In-app updater failed: $($p.ExitCode)" }
@@ -154,15 +167,15 @@ jobs:
         with:
           name: RustTodo-Windows-x64
           path: dist/*
-      - name: Publish v1.6.3 release
+      - name: Publish v1.6.4 release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v1.6.3 --repo "$env:GITHUB_REPOSITORY" 2>$null
+          gh release view v1.6.4 --repo "$env:GITHUB_REPOSITORY" 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "v1.6.3 already exists; preserving published installer"
+            Write-Host "v1.6.4 already exists; preserving published installer"
             exit 0
           }
-          gh release create v1.6.3 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt dist/RustTodo-Symbols-x64.zip --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.6.3' --notes 'Editor navigation recovery, full-width Chat and Markdown layout refinements, opt-in inheritance display, restart command and native crash diagnostics. Matching Windows debugging symbols included. Verified upgrade from v1.6.2.'
+          gh release create v1.6.4 dist/RustTodo-Setup-x64.exe dist/SHA256SUMS.txt dist/RustTodo-Symbols-x64.zip --target "$env:GITHUB_SHA" --repo "$env:GITHUB_REPOSITORY" --title 'Rust Todo v1.6.4' --notes 'Isolated MCP worker processes and fast fresh-chat startup without automatically restoring the last conversation. Preserved local sessions and drafts. Matching Windows debugging symbols included. Verified upgrade from v1.6.3.'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

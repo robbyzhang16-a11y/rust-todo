@@ -19,7 +19,13 @@ impl ChatPanel {
     pub(in crate::chat) fn send(&mut self, ctx: &Context) {
         self.recall.reset();
         self.editing = None;
+        self.startup_send = None;
         if self.input.trim().is_empty() && self.references.is_empty() {
+            return;
+        }
+        if !self.poll_startup() {
+            self.queue_startup_send();
+            ctx.request_repaint();
             return;
         }
         if self.log_error {
