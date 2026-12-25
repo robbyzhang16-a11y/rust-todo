@@ -521,3 +521,147 @@ fn inheritance_toggle_defaults_hidden_but_still_renders_on_click() {
         .iter()
         .any(|p| p["key"] == "parent-key"));
 }
+
+#[test]
+fn project_context_menu_copies_subtree_text_without_overwriting_node_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    let root = panel
+        .agent_write(
+            None,
+            None,
+            Some("主项目".into()),
+            Some(props(&[("branch", "dev")])),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let child = panel
+        .agent_write(
+            None,
+            Some(root),
+            Some("服务".into()),
+            Some(props(&[("路径", r"D:\code\service"), ("命令", "one\ntwo")])),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let other = panel
+        .agent_write(
+            None,
+            None,
+            Some("其他项目".into()),
+            Some(props(&[("other", "not copied")])),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    panel.db.expanded.remove(&root);
+    panel.copy_node(Target::project(other));
+    let before = panel.db.clone();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let none = egui::Modifiers::NONE;
+    let frame = |panel: &mut ProjectPanel, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900., 650.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| panel.show(ui));
+            },
+        )
+    };
+    let click = |panel: &mut ProjectPanel, pos: egui::Pos2, button| {
+        let mut commands = Vec::new();
+        for pressed in [true, false] {
+            let out = frame(
+                panel,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: none,
+                    },
+                ],
+            );
+            commands.extend(out.platform_output.commands);
+        }
+        commands
+    };
+    frame(&mut panel, vec![]);
+    let out = frame(&mut panel, vec![]);
+    click(
+        &mut panel,
+        label(&out, "主项目"),
+        egui::PointerButton::Secondary,
+    );
+    let out = frame(&mut panel, vec![]);
+    let commands = click(
+        &mut panel,
+        label(&out, "复制文本"),
+        egui::PointerButton::Primary,
+    );
+    let text = commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("copy text command from actual context menu");
+    assert_eq!(
+        text,
+        "[主项目]\nbranch = dev\n\n[主项目 / 服务]\n命令 = one\ntwo\n路径 = D:\\code\\service\n"
+    );
+    assert_eq!(panel.db, before);
+    assert_eq!(panel.clipboard.as_ref().unwrap().nodes[0].id, other);
+    assert!(panel.db.exists(Target::project(child)));
+}
+
+#[test]
+fn subtree_text_respects_inheritance_and_global_reference_scope() {
+    use super::super::clipboard::subtree_text;
+    let mut db = super::ProjectDb::default();
+    let parent = db.create_project("父").unwrap();
+    let root = db
+        .add(
+            super::super::model::Area::Projects,
+            Some(parent),
+            "子",
+            props(&[("name", "服务")]),
+        )
+        .unwrap();
+    let leaf = db
+        .add(
+            super::super::model::Area::Projects,
+            Some(root),
+            "叶",
+            props(&[("port", "8080")]),
+        )
+        .unwrap();
+    db.props_mut(Target::project(parent))
+        .unwrap()
+        .insert("env".into(), "test".into());
+    db.global = props(&[("endpoint", "localhost"), ("unreferenced", "hidden")]);
+    db.set_public_reference(Target::project(root), "endpoint", true)
+        .unwrap();
+    let t = Target::project(root);
+    let exact = subtree_text(&db, t, false).unwrap();
+    assert_eq!(
+        exact,
+        "[父 / 子]\nname = 服务\n\n[父 / 子 / 叶]\nport = 8080\n"
+    );
+    let full = subtree_text(&db, t, true).unwrap();
+    assert_eq!(full.matches("env = test").count(), 2);
+    assert_eq!(full.matches("endpoint = localhost").count(), 2);
+    assert!(!full.contains("unreferenced"));
+    assert_eq!(
+        subtree_text(&db, Target::project(GLOBAL), false).unwrap(),
+        "[公共配置]\nendpoint = localhost\nunreferenced = hidden\n"
+    );
+    assert!(subtree_text(&db, Target::project(leaf + 1), false).is_err());
+}

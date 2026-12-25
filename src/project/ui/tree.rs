@@ -105,7 +105,7 @@ impl ProjectPanel {
             ui.label(RichText::new(&self.clipboard_notice).size(11.).color(MUTED));
         }
         let action = self.draw_tree(ui, Area::Projects, max_height - 60.);
-        action.and_then(|a| self.tree_action(a))
+        action.and_then(|a| self.tree_action(a, ui.ctx()))
     }
 }
 
@@ -204,6 +204,14 @@ fn tree_row(
             .clicked()
         {
             action = Some(TreeAction::Copy(t));
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(!read_only, egui::Button::new("复制文本"))
+            .on_hover_text("复制此节点及所有下级节点的原始键值到系统剪贴板（可能含敏感信息）")
+            .clicked()
+        {
+            action = Some(TreeAction::CopyText(t));
             ui.close_menu();
         }
         let is_global = ProjectDb::is_global(t);

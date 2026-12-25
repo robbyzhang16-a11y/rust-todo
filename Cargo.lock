@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "rust-todo"
-version = "1.6.4"
+version = "1.6.5"
 dependencies = [
  "agentai",
  "aho-corasick",

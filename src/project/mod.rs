@@ -1,4 +1,5 @@
 //! Project workspace controller: editor state, commands, and durable transitions.
+mod clipboard;
 mod context;
 mod model;
 mod storage;
@@ -74,6 +75,7 @@ enum TreeAction {
     Delete(Target),
     Attach(u64),
     Copy(Target),
+    CopyText(Target),
     Paste(Option<u64>),
 }
 enum PropAction {
@@ -415,7 +417,7 @@ impl ProjectPanel {
             Err(e) => self.error = Some(e),
         }
     }
-    fn tree_action(&mut self, a: TreeAction) -> Option<ProjectExcerpt> {
+    fn tree_action(&mut self, a: TreeAction, ctx: &Context) -> Option<ProjectExcerpt> {
         match a {
             TreeAction::Select(t) => self.select(t),
             TreeAction::Toggle(t) => self.expand(t),
@@ -435,6 +437,7 @@ impl ProjectPanel {
                 }
             }
             TreeAction::Copy(t) => self.copy_node(t),
+            TreeAction::CopyText(t) => self.copy_node_text(t, ctx),
             TreeAction::Paste(parent) => self.paste_node(parent),
         }
         None
