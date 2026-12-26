@@ -46,7 +46,7 @@ impl ChatPanel {
         let mut choice = None;
         let title = session_title(&self.log);
         let loading = self.history_loading();
-        let enabled = !loading && !self.busy() && !self.log_error;
+        let enabled = !loading && !self.log_error;
         let selecting = self.history_selection_loading();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
@@ -72,6 +72,9 @@ impl ChatPanel {
                             format!("{} · {}", title, session_date(self.last_activity)),
                         )
                         .on_hover_text("当前会话");
+                        if self.running_count() > 0 {
+                            ui.label(format!("{} 个会话运行中", self.running_count()));
+                        }
                         let mut sessions: Vec<_> = self.sessions.iter().collect();
                         sessions.sort_by_key(|s| std::cmp::Reverse(s.last_activity));
                         egui::ScrollArea::vertical()
@@ -89,6 +92,8 @@ impl ChatPanel {
                                     } else {
                                         title
                                     };
+                                    let title =
+                                        format!("{title}{}", self.session_indicator(session.id));
                                     if ui
                                         .selectable_label(
                                             false,
@@ -136,6 +141,34 @@ impl ChatPanel {
         if let Some(id) = choice {
             self.switch_to_async(id, ui.ctx());
         }
+        if self.running_count() > 1 || self.background_runs.values().any(|r| !r.pending.is_empty())
+        {
+            ui.horizontal_wrapped(|ui| {
+                let n = self.running_count();
+                ui.label(RichText::new(format!("运行中 {n}")).size(11.).color(MUTED));
+                let waiting: Vec<u64> = self
+                    .background_runs
+                    .iter()
+                    .filter(|(_, r)| !r.pending.is_empty())
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in waiting {
+                    let title = self
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| session_title(&s.log))
+                        .unwrap_or("会话".into());
+                    if ui
+                        .add(quiet_button(&format!("{} · 待确认", abbrev(&title, 16))))
+                        .clicked()
+                    {
+                        self.switch_to_parked(id);
+                    }
+                }
+            });
+        }
+        crate::chat::run_diagnostics::render(ui, &self.run_diagnostics);
         ui.separator();
     }
 
@@ -158,7 +191,7 @@ impl ChatPanel {
     /// Unified settings category content. Returns true after save or cancel.
     pub fn settings_ui(&mut self, ui: &mut egui::Ui) -> bool {
         self.begin_settings();
-        if self.busy() {
+        if self.any_busy() {
             ui.label(
                 RichText::new("当前正在生成，请停止或等待完成后再修改 AI 配置。").color(MUTED),
             );
@@ -202,7 +235,7 @@ impl ChatPanel {
             );
         }
         ui.label("模型（可选，留空使用本机 Codex 配置）");
-        ui.add(TextEdit::singleline(&mut draft.model).desired_width(f32::INFINITY));
+        super::composer_view::model_picker(ui, draft, &self.native_models);
         ui.checkbox(
             &mut draft.full_access,
             "Full Access（Codex 可执行本机命令和修改文件，不逐次确认）",

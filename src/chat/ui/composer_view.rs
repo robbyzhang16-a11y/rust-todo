@@ -1,10 +1,17 @@
 //! Docked Chat composer with compact context, approval, status and steering controls.
 use super::{
     chat_column,
-    input::{chat_input, recall_input},
+    input::{chat_input_with_id, recall_input_with_id},
     widgets::{chat_icon, paint_note_icon, reference_label, reference_tooltip, Icon},
 };
-use crate::chat::{history::ChatReference, metrics::NativeMetrics, ChatPanel};
+use crate::chat::{
+    agent::ToolOp,
+    config::{Settings, SETTINGS_FILE},
+    history::ChatReference,
+    metrics::NativeMetrics,
+    native_interaction::{ModelChoice, NativeInput},
+    ChatPanel,
+};
 use crate::theme::{action_button, heading, BG, BLUE, LINE, MUTED, RED, SELECT_ROW, TEXT};
 use eframe::egui::{self, Align, Color32, Context, Frame, Layout, RichText, Sense, Stroke, Vec2};
 
@@ -34,10 +41,183 @@ fn native_metrics_row(ui: &mut egui::Ui, metrics: &NativeMetrics, connected: boo
     });
 }
 
+/// Uses the exact list reported by native model/list; custom providers remain
+/// editable even if their model catalogue is incomplete.
+pub(super) fn model_picker(ui: &mut egui::Ui, settings: &mut Settings, models: &[ModelChoice]) {
+    let model_before = settings.model.clone();
+    let selected = if settings.model.is_empty() {
+        "本机 Codex 默认 / 会话配置"
+    } else {
+        &settings.model
+    };
+    egui::ComboBox::from_id_salt("native-model")
+        .selected_text(selected)
+        .width(ui.available_width().min(330.))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut settings.model, String::new(), "使用本机 Codex 配置");
+            for model in models {
+                ui.selectable_value(
+                    &mut settings.model,
+                    model.model.clone(),
+                    &model.display_name,
+                )
+                .on_hover_text(&model.description);
+            }
+        });
+    if settings.model != model_before {
+        settings.effort.clear();
+    }
+    ui.label(
+        RichText::new("模型 ID（可手动配置）")
+            .size(11.)
+            .color(MUTED),
+    );
+    if ui.text_edit_singleline(&mut settings.model).changed() {
+        settings.effort.clear();
+    }
+    let model = models.iter().find(|m| m.model == settings.model);
+    let selected = if settings.effort.is_empty() {
+        "使用 Codex 配置"
+    } else {
+        &settings.effort
+    };
+    egui::ComboBox::from_id_salt("native-effort")
+        .selected_text(selected)
+        .width(ui.available_width().min(330.))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut settings.effort, String::new(), "使用 Codex 配置");
+            if let Some(model) = model {
+                for effort in &model.supported_reasoning_efforts {
+                    ui.selectable_value(
+                        &mut settings.effort,
+                        effort.reasoning_effort.clone(),
+                        &effort.reasoning_effort,
+                    )
+                    .on_hover_text(&effort.description);
+                }
+            }
+        });
+    if model.is_none() {
+        ui.label(
+            RichText::new("推理强度（本机模型支持的原生值，可留空）")
+                .size(11.)
+                .color(MUTED),
+        );
+        ui.text_edit_singleline(&mut settings.effort);
+    }
+    if models.is_empty() {
+        ui.label(
+            RichText::new("尚未收到 Codex 模型列表；可在发送后查询或直接填写模型 ID。")
+                .size(11.)
+                .color(MUTED),
+        );
+    }
+}
+
+/// Compact composer control. Direct selections save only on a click; custom
+/// text entry remains in the main settings view.
+fn quick_model_picker(
+    ui: &mut egui::Ui,
+    candidate: &mut Settings,
+    models: &[ModelChoice],
+    observed: &str,
+) {
+    ui.label(RichText::new("下一轮模型").strong().size(11.5));
+    let before = candidate.model.clone();
+    ui.selectable_value(&mut candidate.model, String::new(), "本机 / 会话默认");
+    egui::ScrollArea::vertical()
+        .id_salt("native-model-quick-list")
+        .max_height(150.)
+        .show(ui, |ui| {
+            for model in models {
+                ui.selectable_value(
+                    &mut candidate.model,
+                    model.model.clone(),
+                    &model.display_name,
+                )
+                .on_hover_text(&model.description);
+            }
+        });
+    if before != candidate.model {
+        candidate.effort.clear();
+    }
+    if models.is_empty() {
+        ui.label(
+            RichText::new("Codex 尚未报告模型列表；可在设置中手动填写。")
+                .size(11.)
+                .color(MUTED),
+        );
+    }
+    ui.separator();
+    ui.label(RichText::new("下一轮推理强度").strong().size(11.5));
+    ui.selectable_value(&mut candidate.effort, String::new(), "本机 / 会话默认");
+    let id = if candidate.model.is_empty() {
+        observed
+    } else {
+        &candidate.model
+    };
+    if let Some(model) = models.iter().find(|m| m.model == id) {
+        for effort in &model.supported_reasoning_efforts {
+            ui.selectable_value(
+                &mut candidate.effort,
+                effort.reasoning_effort.clone(),
+                &effort.reasoning_effort,
+            )
+            .on_hover_text(&effort.description);
+        }
+    }
+}
+
+fn show_native_input(
+    ui: &mut egui::Ui,
+    input: &mut NativeInput,
+) -> Option<Result<serde_json::Value, String>> {
+    let mut action = None;
+    Frame::new().fill(BG).stroke(Stroke::new(1_f32, LINE)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new("Codex 提问").font(heading(12.)).color(TEXT));
+        ui.label(RichText::new("请选择或填写答案后提交；不会自动回答。").size(11.).color(MUTED));
+        egui::ScrollArea::vertical().id_salt(("native-question", input.item_id.as_str())).max_height(220.).show(ui, |ui| {
+            for q in &input.questions {
+                ui.push_id(&q.id, |ui| {
+                    ui.label(RichText::new(&q.header).strong());
+                    ui.label(&q.question);
+                    let draft = input.drafts.entry(q.id.clone()).or_default();
+                    let options = q.options.as_deref().unwrap_or_default();
+                    for (i,opt) in options.iter().enumerate() {
+                        ui.radio_value(&mut draft.selected, Some(i), &opt.label).on_hover_text(&opt.description);
+                    }
+                    if options.is_empty() || q.is_other {
+                        if !options.is_empty() {ui.radio_value(&mut draft.selected, None, "其他（自行填写）");}
+                        if draft.selected.is_none() {
+                            let mut edit=egui::TextEdit::singleline(&mut draft.other)
+                                .password(q.is_secret)
+                                .desired_width(ui.available_width()).show(ui);
+                            if q.is_secret {
+                                edit.state.clear_undoer();
+                                edit.state.store(ui.ctx(), edit.response.id);
+                            }
+                        }
+                        if q.is_secret { ui.label(RichText::new("输入会被遮盖；仅向 Codex 提交，应用不记录答案；Codex 的会话与日志仍由 Codex 自主管理。").size(10.5).color(MUTED)); }
+                    }
+                    ui.separator();
+                });
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("取消").clicked() { action = Some(Err("用户取消提问".into())); }
+            if ui.add_enabled(input.can_submit(),action_button("提交答案")).clicked() {
+                action=input.response().map(Ok);
+            }
+        });
+    });
+    action
+}
+
 impl ChatPanel {
     pub(super) fn show_composer(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         // Allocate the bottom dock first; history scrolls without moving the controls.
-        egui::TopBottomPanel::bottom("chat-composer")
+        egui::TopBottomPanel::bottom(egui::Id::new(("chat-composer",self.active_id)))
             .resizable(false)
             .frame(
                 Frame::new()
@@ -98,20 +278,23 @@ impl ChatPanel {
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     let messages = self.recalled_messages();
-                                    recall_input(
+                                    let input_id=egui::Id::new(("ai-chat-message",self.active_id));
+                                    recall_input_with_id(
                                         ui,
                                         &mut self.input,
                                         &mut self.recall,
                                         &messages,
                                         self.input_ime,
+                                        input_id,
                                     );
-                                    chat_input(
+                                    chat_input_with_id(
                                         ui,
                                         &mut self.input,
                                         true,
                                         &mut self.input_ime,
                                         &mut self.focus_input,
                                         !self.references.is_empty(),
+                                        input_id,
                                     )
                                 })
                                 .inner;
@@ -158,38 +341,32 @@ impl ChatPanel {
                                         } else {
                                             "应用配置（等待 Codex 报告）"
                                         };
-                                        let permission = if self.settings.full_access {
+                                        let permission = if self.run_full_access.unwrap_or(self.settings.full_access) {
                                             "Full Access"
                                         } else {
                                             "确认模式"
                                         };
-                                        let permission_width = ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                permission.into(),
-                                                egui::FontId::proportional(11.),
-                                                MUTED,
-                                            )
-                                            .size()
-                                            .x;
-                                        let model_width =
-                                            (ui.available_width() - permission_width - 7.)
-                                                .max(18.)
-                                                .min(210.);
-                                        let label = ui
-                                            .add_sized(
-                                                Vec2::new(model_width, 20.),
-                                                egui::Label::new(
-                                                    RichText::new(model).size(11.5).color(MUTED),
-                                                )
-                                                .truncate()
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_text(format!(
-                                                "{model} · {model_source} · 统一设置"
-                                            ));
-                                        if label.clicked() && !busy {
-                                            self.settings_request = true;
+                                        let mut candidate = self.settings.clone();
+                                        ui.add_enabled_ui(!busy, |ui| {
+                                            ui.menu_button(
+                                                RichText::new(if candidate.model.is_empty() {model.chars().take(18).collect::<String>()} else {format!("{} ▾", candidate.model.chars().take(16).collect::<String>())}).size(11.5).color(MUTED),
+                                                |ui| {
+                                                    ui.set_max_width(360.);
+                                                    ui.label(format!("当前：{model} · {model_source}"));
+                                                    ui.label("以下设置应用于下一次发送");
+                                                    quick_model_picker(ui, &mut candidate, &self.native_models, model);
+                                                    if ui.button("更多设置…").clicked() {
+                                                        self.settings_request = true;
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            ).response.on_hover_text(format!("当前：{model} · {model_source}（点击切换下一轮模型及推理强度）"));
+                                        });
+                                        if candidate != self.settings && !busy {
+                                            match candidate.save(&self.dir.join(SETTINGS_FILE)) {
+                                                Ok(()) => self.settings = candidate,
+                                                Err(e) => self.message = format!("模型配置保存失败：{e}"),
+                                            }
                                         }
                                         ui.label(RichText::new(permission).size(11.).color(MUTED))
                                             .on_hover_text(
@@ -226,9 +403,22 @@ impl ChatPanel {
     }
 
     fn show_approval(&mut self, ui: &mut egui::Ui) {
-        let Some(req) = self.pending.front() else {
+        while self.pending.front().is_some_and(|r| r.reply.is_closed()) {
+            self.pending.pop_front();
+        }
+        let Some(req) = self.pending.front_mut() else {
             return;
         };
+        if let ToolOp::NativeInput { input } = &mut req.op {
+            let action = show_native_input(ui, input);
+            if let Some(answer) = action {
+                if let Some(req) = self.pending.pop_front() {
+                    req.finish(answer);
+                }
+            }
+            ui.add_space(4.);
+            return;
+        }
         let detail = req.op.details();
         Frame::new()
             .fill(BG)
@@ -409,6 +599,63 @@ mod tests {
             collect(&shape.shape, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn native_input_ui_renders_choices_and_masks_secret_without_auto_submit() {
+        use crate::chat::native_interaction::AnswerDraft;
+        let ctx = Context::default();
+        crate::theme::configure(&ctx);
+        let mut input=NativeInput::parse(&json!({"itemId":"test","questions":[
+            {"id":"choice","header":"Choice","question":"Choose one","options":[{"label":"Red","description":"R"},{"label":"Blue","description":"B"}]},
+            {"id":"secret","header":"Secret","question":"Secret field","isSecret":true}
+        ]})).unwrap();
+        input.drafts.insert(
+            "choice".into(),
+            AnswerDraft {
+                selected: Some(1),
+                ..Default::default()
+            },
+        );
+        input.drafts.insert(
+            "secret".into(),
+            AnswerDraft {
+                selected: None,
+                other: "masked-secret-test".into(),
+            },
+        );
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(620., 420.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(show_native_input(ui, &mut input).is_none());
+                });
+            },
+        );
+        fn collect(shape: &egui::Shape, text: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    text.push_str(t.galley.text());
+                    text.push(' ');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, text)),
+                _ => {}
+            }
+        }
+        let mut painted = String::new();
+        for shape in &output.shapes {
+            collect(&shape.shape, &mut painted);
+        }
+        assert!(painted.contains("Red") && painted.contains("Blue"));
+        assert!(painted.contains("Secret field"));
+        assert!(!painted.contains("masked-secret-test"));
+        assert!(input.can_submit());
     }
 
     #[test]

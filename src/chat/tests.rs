@@ -396,8 +396,9 @@ fn history_retention_uses_message_activity_and_preserves_current_busy_and_drafts
     chat.sessions[0].last_activity = now - 90 * 86400;
     chat.cleanup_history(now);
     assert_eq!(chat.sessions.len(), 1);
-    chat.switch_to(3);
-    assert_eq!(chat.active_id, 1, "must not switch during a worker run");
+    // Busy sessions are now allowed to switch; retention must still protect
+    // active and parked runs. Keep this fixture current for the expiry checks.
+    assert!(chat.any_busy());
     drop(tx);
     chat.rx = None;
     chat.drafts.insert(

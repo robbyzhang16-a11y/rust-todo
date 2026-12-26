@@ -42,6 +42,7 @@ pub struct RightWorkspace {
     expanded: bool,
     ai_extensions: bool,
     recovery_written: bool,
+    pub(crate) backup: crate::backup::BackupUi,
 }
 impl RightWorkspace {
     pub fn load(dir: &Path) -> Self {
@@ -101,6 +102,7 @@ impl RightWorkspace {
     }
     pub fn close_settings(&mut self, chat: &mut ChatPanel) {
         self.settings_visible = false;
+        self.backup.cancel_preview();
         self.draft = None;
         chat.close_settings();
     }

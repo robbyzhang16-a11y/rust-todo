@@ -5,6 +5,9 @@ mod composer;
 mod config;
 mod history;
 mod metrics;
+mod native_interaction;
+mod parallel;
+mod run_diagnostics;
 mod startup;
 mod storage;
 #[cfg(test)]
@@ -55,6 +58,12 @@ pub struct ChatPanel {
     rx: Option<mpsc::Receiver<WorkerEvent>>,
     codex_service: Option<agent::CodexService>,
     metrics: metrics::NativeMetrics,
+    run_diagnostics: run_diagnostics::RunDiagnostics,
+    run_full_access: Option<bool>,
+    native_models: Vec<native_interaction::ModelChoice>,
+    background_runs: HashMap<u64, parallel::ParkedSession>,
+    completed_runs: HashMap<u64, parallel::CompletedSession>,
+    displayed_id_override: Option<u64>,
     history_selection: Option<(u64, mpsc::Receiver<Result<ChatSession, String>>)>,
     cancel: Option<oneshot::Sender<()>>,
     steer_tx: Option<mpsc::Sender<String>>,
@@ -154,6 +163,12 @@ impl ChatPanel {
             rx: None,
             codex_service: None,
             metrics: metrics::NativeMetrics::default(),
+            run_diagnostics: run_diagnostics::RunDiagnostics::default(),
+            run_full_access: None,
+            native_models: vec![],
+            background_runs: HashMap::new(),
+            completed_runs: HashMap::new(),
+            displayed_id_override: None,
             history_selection: None,
             cancel: None,
             steer_tx: None,
@@ -232,8 +247,8 @@ impl ChatPanel {
     pub fn request_close(&mut self) -> bool {
         self.startup_send = None;
         self.history_selection = None;
-        if self.busy() {
-            self.cancel_run();
+        if self.any_busy() {
+            self.cancel_all_runs();
             return false;
         }
         if (self.log_save_failed || self.persisted_drafts || self.has_composer_drafts())
@@ -253,8 +268,7 @@ impl ChatPanel {
     pub fn prepare_update_restart(&mut self) -> bool {
         self.startup_send = None;
         self.history_selection = None;
-        self.interrupt_for_update();
-        self.codex_service.take();
+        self.interrupt_all_for_update();
         // Ensure both history and editor inputs survive, even if starting the
         // helper fails and the user continues using this process.
         let path = self.dir.join(SETTINGS_RECOVERY_FILE);

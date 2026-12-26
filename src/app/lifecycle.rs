@@ -5,6 +5,41 @@ use chrono::Local;
 use eframe::egui::{self, Color32, Context, Frame};
 use std::time::Instant;
 impl TodoApp {
+    fn backup_action(&mut self, action: crate::backup::Action) {
+        use crate::backup::{self, Action};
+        let restore = matches!(&action, Action::Restore(_));
+        let dir = self.todo.backup_dir();
+        let result = if self.chat.any_busy() {
+            Err("AI 会话正在运行，请先完成或停止会话。".into())
+        } else if !self.todo.prepare_backup(restore)
+            || !self.notes.prepare_backup(restore)
+            || !self.project.prepare_backup(restore)
+        {
+            Err("请先完成任务、笔记和项目的未保存编辑或恢复草稿，并确认数据文件可读取。".into())
+        } else {
+            match action {
+                Action::Create => backup::create(&dir),
+                Action::Restore(bundle) => backup::restore(&dir, &bundle),
+            }
+        };
+        if restore && result.is_ok() {
+            self.todo.reload_backup();
+            self.notes = crate::notes::NoteWorkspace::load(dir.join("notes.json"));
+            self.project = crate::project::ProjectPanel::load(dir);
+        } else if backup::pending(&dir) {
+            // A partially applied restore must never be followed by autosave
+            // from old live workspaces. Startup will complete the journal.
+            self.restore_blocked = Some(
+                result
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or_else(|| "等待恢复".into()),
+            );
+        }
+        self.right.backup.result(result, restore);
+    }
+
     pub(crate) fn prepare_update_restart(&mut self) -> Result<(), String> {
         self.todo.prepare_update_restart()?;
         if !self.notes.flush() {
@@ -24,6 +59,17 @@ impl TodoApp {
 }
 impl eframe::App for TodoApp {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if let Some(error) = &self.restore_blocked {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("数据恢复未完成");
+                ui.label("为保护数据，应用已暂停写入。请退出并重新启动，程序将继续恢复。");
+                ui.label(error);
+                if ui.button("退出").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            return;
+        }
         if self.updates.installing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -67,6 +113,13 @@ impl eframe::App for TodoApp {
         }
         if self.right.settings_is_open() {
             self.right.settings_page(ctx, &mut self.chat);
+            if let Some(action) = self.right.backup.take_action() {
+                self.backup_action(action);
+                if self.restore_blocked.is_some() {
+                    ctx.request_repaint();
+                    return;
+                }
+            }
         } else if self.right.is_expanded() {
             egui::CentralPanel::default().show(ctx, |_| {});
         } else {
@@ -148,5 +201,42 @@ impl eframe::App for TodoApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         self.todo.deletion_dialog(ctx);
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    use crate::{app::test_app, backup, todo::Database};
+    #[test]
+    fn app_restore_reloads_live_workspaces_before_other_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(Module::Todo, dir.path().to_path_buf(), Database::default());
+        app.notes
+            .agent_write(None, Some("before".into()), Some("first".into()))
+            .unwrap();
+        app.backup_action(backup::Action::Create);
+        let path = std::fs::read_dir(dir.path().join("Backups"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        app.notes
+            .agent_write(Some(1), Some("after".into()), Some("second".into()))
+            .unwrap();
+        app.backup_action(backup::Action::Restore(
+            backup::Bundle::read(&path).unwrap(),
+        ));
+        assert!(app.restore_blocked.is_none());
+        assert_eq!(app.notes.agent_read(1).unwrap()["body"], "first");
+        assert_eq!(app.notes.agent_read(1).unwrap()["title"], "before");
+        // Subsequent edits operate on restored state rather than stale cached data.
+        app.notes
+            .agent_write(Some(1), None, Some("third".into()))
+            .unwrap();
+        let mut reloaded = crate::notes::NoteWorkspace::load(dir.path().join("notes.json"));
+        assert_eq!(reloaded.agent_read(1).unwrap()["title"], "before");
+        assert_eq!(reloaded.agent_read(1).unwrap()["body"], "third");
     }
 }

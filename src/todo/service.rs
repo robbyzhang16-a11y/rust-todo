@@ -60,6 +60,21 @@ impl TodoWorkspace {
             task_recovery_written: false,
         }
     }
+    pub(crate) fn prepare_backup(&mut self, restoring: bool) -> bool {
+        (restoring || !self.load_failed)
+            && !self.confirm_delete
+            && self.quick_add.trim().is_empty()
+            && self.save_draft()
+    }
+    pub(crate) fn backup_dir(&self) -> std::path::PathBuf {
+        self.path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf()
+    }
+    pub(crate) fn reload_backup(&mut self) {
+        *self = Self::load(self.path.clone(), self.font_ok);
+    }
     pub(crate) fn has_draft(&self) -> bool {
         self.draft.is_some()
     }

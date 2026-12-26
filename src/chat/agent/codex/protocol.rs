@@ -4,10 +4,12 @@ use super::transport::Transport;
 use crate::chat::{
     agent::bridge::{Bridge, ToolOp, ToolRequest, WorkerEvent},
     config::Settings,
+    native_interaction::{parse_catalog, CommandOutput, NativeInput},
+    run_diagnostics::RunDiagnosticEvent,
 };
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::mpsc,
     time::{Duration, Instant},
@@ -171,9 +173,7 @@ fn tool_trace(item: &Value) -> Option<(String, String, String, bool)> {
     };
     let result = match kind {
         "mcpToolCall" => json!({"result":item["result"],"error":item["error"]}),
-        "commandExecution" => {
-            json!({"output":item["aggregatedOutput"],"exitCode":item["exitCode"]})
-        }
+        "commandExecution" => Value::Null, // final output is bounded separately
         _ => item.clone(),
     };
     let failed = matches!(
@@ -190,6 +190,7 @@ struct Pending {
     name: String,
     reply: oneshot::Receiver<Result<Value, String>>,
     approval: bool,
+    native_input: bool,
 }
 struct Rpc {
     broken: bool,
@@ -294,6 +295,7 @@ fn stopped(stop: &mut oneshot::Receiver<()>) -> bool {
 struct RuntimeConfig {
     executable: std::path::PathBuf,
     model: String,
+    effort: String,
     prompt: String,
     full_access: bool,
     config_stamp: Option<(std::time::SystemTime, u64)>,
@@ -313,6 +315,7 @@ impl RuntimeConfig {
         Ok(Self {
             executable: settings.executable()?,
             model: settings.model.clone(),
+            effort: settings.effort.clone(),
             prompt: settings.system_prompt.clone(),
             full_access: settings.full_access,
             config_stamp: codex_config_stamp(),
@@ -329,6 +332,7 @@ pub(super) struct Runtime {
     config: RuntimeConfig,
     cwd: std::path::PathBuf,
     loaded: Option<LoadedThread>,
+    catalog_loaded: bool,
 }
 impl Runtime {
     pub(super) fn matches(&self, settings: &Settings) -> bool {
@@ -366,6 +370,7 @@ impl Runtime {
             config,
             cwd,
             loaded: None,
+            catalog_loaded: false,
         })
     }
     pub(super) fn close(mut self) {
@@ -408,6 +413,9 @@ impl Runtime {
         let mut params = json!({"cwd":cwd,"developerInstructions":instructions,"approvalPolicy":if settings.full_access{"never"}else{"on-request"},"sandbox":if settings.full_access{"danger-full-access"}else{"workspace-write"}});
         if !settings.model.trim().is_empty() {
             params["model"] = json!(settings.model.trim());
+        }
+        if !settings.effort.trim().is_empty() {
+            params["config"] = json!({"model_reasoning_effort":settings.effort.trim()});
         }
         let method = if let Some(id) = thread_id {
             params["threadId"] = json!(id);
@@ -489,10 +497,15 @@ impl Runtime {
         if stopped(stop) {
             return Err("已停止".into());
         }
-        let start = rpc.request(
-            "turn/start",
-            json!({"threadId":thread,"input":input(prompt)}),
-        )?;
+        let mut params = json!({"threadId":thread,"input":input(prompt)});
+        if !self.config.model.trim().is_empty() {
+            params["model"] = json!(self.config.model.trim());
+        }
+        if !self.config.effort.trim().is_empty() {
+            params["effort"] = json!(self.config.effort.trim());
+        }
+        bridge.emit(WorkerEvent::RunDiagnostic(RunDiagnosticEvent::submitted()));
+        let start = rpc.request("turn/start", params)?;
         let res = rpc.wait(start, stop, Duration::from_secs(45), true)?;
         let turn = res["turn"]["id"]
             .as_str()
@@ -501,8 +514,16 @@ impl Runtime {
         if !bridge.emit(WorkerEvent::TurnStarted(turn.clone())) {
             return Err("应用已关闭".into());
         }
+        let mut catalogue_id = if !self.catalog_loaded {
+            Some(rpc.request("model/list", json!({"limit":100,"includeHidden":false}))?)
+        } else {
+            None
+        };
+        let mut output_by_item: HashMap<String, (CommandOutput, Instant, bool)> = HashMap::new();
         let mut pending: Vec<Pending> = vec![];
         let mut seen = HashSet::new();
+        let mut seen_native_input = HashSet::new();
+        let mut diagnostic_text_observed = false;
         let mut interrupt = None;
         let mut steering_id = None;
         let mut steering = VecDeque::new();
@@ -529,6 +550,18 @@ impl Runtime {
                     }
                 }
             }
+            // Emit at most one bounded output snapshot per 100ms per command,
+            // even if Codex sends a large burst of small output deltas.
+            for (id, (output, last, dirty)) in &mut output_by_item {
+                if *dirty && last.elapsed() >= Duration::from_millis(100) {
+                    bridge.emit(WorkerEvent::ToolOutput {
+                        call_id: id.clone(),
+                        output: output.snapshot(),
+                    });
+                    *last = Instant::now();
+                    *dirty = false;
+                }
+            }
             let mut i = 0;
             while i < pending.len() {
                 let result = match pending[i].reply.try_recv() {
@@ -540,7 +573,12 @@ impl Runtime {
                     Err(_) => Err("应用操作已取消".into()),
                 };
                 let p = pending.remove(i);
-                if p.approval {
+                if p.native_input {
+                    match result {
+                        Ok(value) => rpc.response(p.rpc, value)?,
+                        Err(_) => rpc.reject(p.rpc, "User cancelled native input")?,
+                    }
+                } else if p.approval {
                     rpc.response(
                         p.rpc,
                         json!({"decision":if result.is_ok(){"accept"}else{"decline"}}),
@@ -567,6 +605,14 @@ impl Runtime {
                 continue;
             };
             if v.get("method").is_none() {
+                if catalogue_id.is_some_and(|id| v["id"].as_u64() == Some(id)) {
+                    catalogue_id = None;
+                    if v["error"].is_null() {
+                        self.catalog_loaded = true;
+                        bridge.emit(WorkerEvent::ModelCatalog(parse_catalog(&v["result"])));
+                    }
+                    continue;
+                }
                 if steering_id.is_some_and(|id| v["id"].as_u64() == Some(id)) {
                     steering_id = None;
                     if v["error"].is_null() {
@@ -621,6 +667,38 @@ impl Runtime {
                         name,
                         reply: rx,
                         approval: false,
+                        native_input: false,
+                    });
+                } else if method == "item/tool/requestUserInput" {
+                    if p["turnId"].as_str() != Some(&turn) {
+                        rpc.reject(id.clone(), "Native question missing active turn ID")?;
+                        continue;
+                    }
+                    if !seen_native_input.insert(id.to_string()) {
+                        rpc.reject(id.clone(), "Duplicate native question")?;
+                        continue;
+                    }
+                    let input = match NativeInput::parse(p) {
+                        Ok(input) => input,
+                        Err(e) => {
+                            rpc.reject(id.clone(), &e)?;
+                            continue;
+                        }
+                    };
+                    let (reply, rx) = oneshot::channel();
+                    if !bridge.emit(WorkerEvent::Request(ToolRequest {
+                        op: ToolOp::NativeInput { input },
+                        reply,
+                    })) {
+                        return Err("应用已关闭".into());
+                    }
+                    pending.push(Pending {
+                        rpc: id.clone(),
+                        call: String::new(),
+                        name: String::new(),
+                        reply: rx,
+                        approval: false,
+                        native_input: true,
                     });
                 } else if let Some(description) = native_approval(method, p) {
                     let (reply, rx) = oneshot::channel();
@@ -636,6 +714,7 @@ impl Runtime {
                         name: String::new(),
                         reply: rx,
                         approval: true,
+                        native_input: false,
                     });
                 } else {
                     // Do not fabricate credentials, form answers or wider permission grants.
@@ -670,7 +749,28 @@ impl Runtime {
             if let Some(update) = crate::chat::metrics::MetricUpdate::from_notification(method, p) {
                 bridge.emit(WorkerEvent::Metrics(update));
             }
+            if method == "serverRequest/resolved" {
+                // Codex may resolve/expire a pending user question independently.
+                // Closing its oneshot causes the GUI to discard the stale form.
+                pending.retain(|req| req.rpc != p["requestId"]);
+            }
+            let text_diagnostic = method == "item/agentMessage/delta"
+                || (method == "item/completed" && p["item"]["type"] == "agentMessage");
+            if !text_diagnostic || !diagnostic_text_observed {
+                if let Some(event) = RunDiagnosticEvent::from_notification(method, p) {
+                    bridge.emit(WorkerEvent::RunDiagnostic(event));
+                    diagnostic_text_observed |= text_diagnostic;
+                }
+            }
             match method {
+                "item/commandExecution/outputDelta" if p["turnId"].as_str() == Some(&turn) => {
+                    if let (Some(id), Some(delta)) = (p["itemId"].as_str(), p["delta"].as_str()) {
+                        if let Some((output, _, dirty)) = output_by_item.get_mut(id) {
+                            output.append(delta);
+                            *dirty = true;
+                        }
+                    }
+                }
                 "item/agentMessage/delta" => {
                     if let Some(text) = p["delta"].as_str() {
                         if !bridge.emit(WorkerEvent::Text(text.into())) {
@@ -686,12 +786,33 @@ impl Runtime {
                         bridge.emit(WorkerEvent::TextComplete(text));
                     } else if let Some((name, args, result, failed)) = tool_trace(item) {
                         if method == "item/started" {
+                            if item["type"] == "commandExecution" && output_by_item.len() < 128 {
+                                output_by_item.entry(id.clone()).or_insert_with(|| {
+                                    (
+                                        CommandOutput::default(),
+                                        Instant::now() - Duration::from_millis(100),
+                                        false,
+                                    )
+                                });
+                            }
                             bridge.emit(WorkerEvent::ToolStarted {
                                 call_id: id,
                                 name,
                                 args,
                             });
                         } else {
+                            let result = if item["type"] == "commandExecution" {
+                                let live = output_by_item.remove(&id);
+                                let mut output = CommandOutput::default();
+                                if let Some(text) = item["aggregatedOutput"].as_str() {
+                                    output.append(text);
+                                } else if let Some((live, _, _)) = live {
+                                    output = live;
+                                }
+                                format!("{}\n退出码：{}", output.snapshot(), item["exitCode"])
+                            } else {
+                                result
+                            };
                             bridge.emit(WorkerEvent::ToolFinished {
                                 call_id: id,
                                 name,

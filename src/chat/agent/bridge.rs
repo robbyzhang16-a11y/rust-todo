@@ -58,6 +58,9 @@ pub enum ToolOp {
     ApproveNative {
         description: String,
     },
+    NativeInput {
+        input: crate::chat::native_interaction::NativeInput,
+    },
 }
 impl ToolOp {
     pub fn is_write(&self) -> bool {
@@ -70,7 +73,8 @@ impl ToolOp {
         )
     }
     pub(in crate::chat) fn requires_approval(&self, full_access: bool) -> bool {
-        matches!(self, Self::ApproveNative { .. }) || (!full_access && self.is_write())
+        matches!(self, Self::ApproveNative { .. } | Self::NativeInput { .. })
+            || (!full_access && self.is_write())
     }
     pub(in crate::chat) fn details(&self) -> String {
         match self {
@@ -134,6 +138,7 @@ impl ToolOp {
                 serde_json::to_string_pretty(properties).unwrap_or_default()
             ),
             Self::ApproveNative { description } => description.clone(),
+            Self::NativeInput { .. } => "Codex 请求用户输入".into(),
             _ => "读取数据".into(),
         }
     }
@@ -149,6 +154,12 @@ impl ToolRequest {
 }
 pub(in crate::chat) enum WorkerEvent {
     Metrics(crate::chat::metrics::MetricUpdate),
+    RunDiagnostic(crate::chat::run_diagnostics::RunDiagnosticEvent),
+    ToolOutput {
+        call_id: String,
+        output: String,
+    },
+    ModelCatalog(Vec<crate::chat::native_interaction::ModelChoice>),
     ThreadReady {
         id: String,
         model: String,

@@ -29,6 +29,21 @@ fn send(out: &mut impl Write, msg: Value) -> io::Result<()> {
     out.write_all(b"\n")?;
     out.flush()
 }
+// model/list is allowed independently of an active turn and may arrive
+// while the fixture waits for steering, approval or a dynamic tool reply.
+fn fixture_read(reader: &mut impl BufRead, out: &mut impl Write) -> io::Result<Value> {
+    loop {
+        let msg = read(reader)?;
+        if msg["method"] == "model/list" {
+            send(
+                out,
+                json!({"id":msg["id"],"result":{"data":[{"model":"fixture","displayName":"Fixture Native Model","description":"Test-only model","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"high","description":"test effort"}]}],"nextCursor":null}}),
+            )?;
+        } else {
+            return Ok(msg);
+        }
+    }
+}
 pub(super) fn fixture(mut reader: impl BufRead, mut out: impl Write) -> io::Result<()> {
     send(&mut out, json!({"bridge":"ready"}))?;
     let init = read(&mut reader)?;
@@ -40,7 +55,7 @@ pub(super) fn fixture(mut reader: impl BufRead, mut out: impl Write) -> io::Resu
     assert_eq!(read(&mut reader)?["method"], "initialized");
     let mut active: Option<String> = None;
     let mut turn_count = 0;
-    while let Ok(request) = read(&mut reader) {
+    while let Ok(request) = fixture_read(&mut reader, &mut out) {
         let method = request["method"].as_str().unwrap();
         let params = &request["params"];
         match method {
@@ -100,8 +115,49 @@ pub(super) fn fixture(mut reader: impl BufRead, mut out: impl Write) -> io::Resu
             json!({"id":turn["id"],"result":{"turn":{"id":tid}}}),
         )?;
         let scope = json!({"threadId":new_thread,"turnId":tid});
+        if prompt == "native-interaction" {
+            assert_eq!(turn["params"]["model"], "fixture");
+            assert_eq!(turn["params"]["effort"], "high");
+            let mut p = scope.clone();
+            p["item"] = json!({"id":"cmd-native","type":"commandExecution","command":"echo test","cwd":"fixture","status":"inProgress"});
+            send(&mut out, json!({"method":"item/started","params":p}))?;
+            let mut p = scope.clone();
+            p["itemId"] = json!("cmd-native");
+            p["delta"] = json!("live output");
+            send(
+                &mut out,
+                json!({"method":"item/commandExecution/outputDelta","params":p}),
+            )?;
+            p["turnId"] = json!("other-turn");
+            p["delta"] = json!("wrong turn");
+            send(
+                &mut out,
+                json!({"method":"item/commandExecution/outputDelta","params":p}),
+            )?;
+            let mut p = scope.clone();
+            p["itemId"] = json!("input-native");
+            p["isBlocking"] = json!(true);
+            p["questions"] = json!([
+                {"header":"Select","id":"q1","question":"Which?","options":[{"label":"One","description":"one"},{"label":"Two","description":"two"}]},
+                {"header":"Secret","id":"q2","question":"Type a secret","isSecret":true}
+            ]);
+            send(
+                &mut out,
+                json!({"id":88,"method":"item/tool/requestUserInput","params":p}),
+            )?;
+            let answer = fixture_read(&mut reader, &mut out)?;
+            assert_eq!(answer["id"], 88);
+            assert_eq!(
+                answer["result"],
+                json!({"answers":{"q1":{"answers":["Two"]},"q2":{"answers":["native-secret-fixture-only"]}}})
+            );
+            let mut p = scope.clone();
+            // Deliberately omit aggregatedOutput to verify live output survives.
+            p["item"] = json!({"id":"cmd-native","type":"commandExecution","command":"echo test","cwd":"fixture","status":"completed","exitCode":0});
+            send(&mut out, json!({"method":"item/completed","params":p}))?;
+        }
         if prompt == "stop" {
-            let msg = read(&mut reader)?;
+            let msg = fixture_read(&mut reader, &mut out)?;
             assert_eq!(msg["method"], "turn/interrupt");
             send(&mut out, json!({"id":msg["id"],"result":{}}))?;
             send(
@@ -122,12 +178,12 @@ pub(super) fn fixture(mut reader: impl BufRead, mut out: impl Write) -> io::Resu
                 &mut out,
                 json!({"method":"item/commandExecution/requestApproval","id":77,"params":p}),
             )?;
-            let answer = read(&mut reader)?;
+            let answer = fixture_read(&mut reader, &mut out)?;
             assert_eq!(answer["id"], 77);
             assert_eq!(answer["result"]["decision"], "accept");
         }
         if prompt == "steer" {
-            let msg = read(&mut reader)?;
+            let msg = fixture_read(&mut reader, &mut out)?;
             assert_eq!(msg["method"], "turn/steer");
             assert_eq!(msg["params"]["expectedTurnId"], tid);
             assert_eq!(msg["params"]["input"][0]["text"], "补充");
@@ -141,7 +197,7 @@ pub(super) fn fixture(mut reader: impl BufRead, mut out: impl Write) -> io::Resu
             &mut out,
             json!({"method":"item/tool/call","id":99,"params":p}),
         )?;
-        let result = read(&mut reader)?;
+        let result = fixture_read(&mut reader, &mut out)?;
         assert_eq!(result["id"], 99);
         assert_eq!(result["result"]["success"], true);
         // Native server requests cannot cause a duplicate app write.
@@ -149,7 +205,7 @@ pub(super) fn fixture(mut reader: impl BufRead, mut out: impl Write) -> io::Resu
             &mut out,
             json!({"method":"item/tool/call","id":100,"params":p}),
         )?;
-        let dup = read(&mut reader)?;
+        let dup = fixture_read(&mut reader, &mut out)?;
         assert_eq!(dup["result"]["success"], false);
         let mut p = scope.clone();
         p["itemId"] = json!("reply");
@@ -322,6 +378,70 @@ fn codex_native_approval_waits_for_explicit_decision() {
     req.finish(Ok(json!({"approved":true})));
     spin(&mut panel, |p| !p.busy());
     assert!(panel.message.is_empty(), "{}", panel.message);
+}
+
+#[test]
+fn native_catalog_command_output_and_input_are_scoped_and_transient() {
+    use crate::chat::native_interaction::AnswerDraft;
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = panel(dir.path().to_path_buf());
+    let ctx = Context::default();
+    panel.input = "hello".into();
+    panel.send(&ctx);
+    spin(&mut panel, |p| !p.busy());
+    assert!(panel.native_models.iter().any(|m| m.model == "fixture"
+        && m.supported_reasoning_efforts
+            .iter()
+            .any(|e| e.reasoning_effort == "high")));
+    panel.settings.model = "fixture".into();
+    panel.settings.effort = "high".into();
+    // Even Full Access must not answer the native question without user input.
+    panel.settings.full_access = true;
+    panel.input = "native-interaction".into();
+    panel.send(&ctx);
+    spin(&mut panel, |p| {
+        p.has_pending_approval()
+            && p.log.lines.iter().any(|l| {
+                l.trace
+                    .as_ref()
+                    .is_some_and(|t| t.call_id == "cmd-native" && t.result.contains("live output"))
+            })
+    });
+    let mut request = panel.pending.pop_front().unwrap();
+    let ToolOp::NativeInput { input } = &mut request.op else {
+        panic!("native question not queued");
+    };
+    assert!(input.response().is_none());
+    input.drafts.insert(
+        "q1".into(),
+        AnswerDraft {
+            selected: Some(1),
+            ..Default::default()
+        },
+    );
+    input.drafts.insert(
+        "q2".into(),
+        AnswerDraft {
+            selected: None,
+            other: "native-secret-fixture-only".into(),
+        },
+    );
+    let answer = input.response().unwrap();
+    request.finish(Ok(answer));
+    spin(&mut panel, |p| !p.busy());
+    assert!(panel.message.is_empty(), "{}", panel.message);
+    let trace = panel
+        .log
+        .lines
+        .iter()
+        .find_map(|l| l.trace.as_ref().filter(|t| t.call_id == "cmd-native"))
+        .unwrap();
+    assert!(trace.result.contains("live output"));
+    assert!(trace.result.contains("退出码：0"));
+    assert!(!trace.result.contains("wrong turn"));
+    assert!(!serde_json::to_string(&panel.log)
+        .unwrap()
+        .contains("native-secret-fixture-only"));
 }
 
 // CI installs a pinned official CLI into a disposable directory and sets a

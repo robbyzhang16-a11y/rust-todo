@@ -105,6 +105,15 @@ pub struct ProjectPanel {
     dialog_error: String,
 }
 impl ProjectPanel {
+    pub(crate) fn validate_backup(path: &std::path::Path) -> Result<(), String> {
+        ProjectDb::load(path).map(|_| ())
+    }
+    pub(crate) fn prepare_backup(&mut self, restoring: bool) -> bool {
+        (restoring || !self.load_failed)
+            && !self.recovery_blocked
+            && self.dialog.is_none()
+            && self.flush()
+    }
     pub fn load(dir: PathBuf) -> Self {
         let path = dir.join("projects.json");
         let (db, load_failed, error) = match ProjectDb::load(&path) {

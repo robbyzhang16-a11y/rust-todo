@@ -40,6 +40,13 @@ impl ChatPanel {
             self.enqueue_steering();
             return;
         }
+        if !self.can_start_parallel() {
+            self.message = format!(
+                "最多同时运行 {} 个会话，请等待其中一个结束。",
+                crate::chat::parallel::MAX_CONCURRENT
+            );
+            return;
+        }
         if self.log.is_legacy() {
             self.message =
                 "这是旧 AgentAI 会话，仅保留供查看。请新建 Codex 对话，旧记录不会自动发送给模型。"
@@ -127,6 +134,8 @@ impl ChatPanel {
             tx: tx.clone(),
             ctx: ctx.clone(),
         };
+        self.run_diagnostics = Default::default();
+        self.run_full_access = Some(settings.full_access);
         self.rx = Some(rx);
         self.cancel = Some(cancel);
         self.steer_tx = Some(steer_tx);

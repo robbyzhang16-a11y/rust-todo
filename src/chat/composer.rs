@@ -109,6 +109,10 @@ impl ChatPanel {
         if self.busy() || self.log_error || self.history_selection_loading() {
             return;
         }
+        if !self.can_start_parallel() {
+            self.message = "并行会话已达上限，请等待其中一个结束。".into();
+            return;
+        }
         let Some(edit) = self.editing.as_ref() else {
             return;
         };

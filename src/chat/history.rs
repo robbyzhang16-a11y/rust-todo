@@ -11,8 +11,9 @@ use std::fmt;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::BufReader,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 pub(super) fn now_seconds() -> i64 {
     chrono::Utc::now().timestamp()
@@ -74,6 +75,8 @@ pub(super) struct ChatLog {
     pub(super) legacy: bool,
     #[serde(skip)]
     pub(super) archive: Option<ArchiveRef>,
+    #[serde(skip)]
+    pub(super) persistence: Arc<Mutex<Option<PersistedBaseline>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) native_thread: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -232,6 +235,10 @@ pub(super) struct ArchiveRef {
     title: String,
     has_content: bool,
     interrupted: bool,
+    #[serde(default)]
+    journal_bytes: u64,
+    #[serde(default)]
+    journal_records: u32,
 }
 #[derive(Serialize, Deserialize)]
 struct IndexEntry {
@@ -265,6 +272,189 @@ fn archive_path(dir: &Path, id: u64, generation: u64) -> PathBuf {
     dir.join(SESSION_DIR)
         .join(format!("session-{id}-{generation}.json"))
 }
+fn journal_path(dir: &Path, id: u64, generation: u64) -> PathBuf {
+    dir.join(SESSION_DIR)
+        .join(format!("session-{id}-{generation}.jsonl"))
+}
+
+/// A delta includes absolute line positions, so a changed tool or streaming
+/// response can be replaced without rewriting older transcript lines.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LogMetadata {
+    legacy: bool,
+    native_thread: Option<String>,
+    turn_ids: std::collections::BTreeMap<usize, String>,
+    fork_before: Option<String>,
+    model: String,
+    in_flight: bool,
+    queued: Vec<SessionDraft>,
+}
+impl LogMetadata {
+    fn of(log: &ChatLog) -> Self {
+        Self {
+            legacy: log.legacy || log.legacy_protocol,
+            native_thread: log.native_thread.clone(),
+            turn_ids: log.turn_ids.clone(),
+            fork_before: log.fork_before.clone(),
+            model: log.model.clone(),
+            in_flight: log.in_flight,
+            queued: log.queued.clone(),
+        }
+    }
+    fn apply(self, log: &mut ChatLog) {
+        log.legacy = self.legacy;
+        log.legacy_protocol = false;
+        log.native_thread = self.native_thread;
+        log.turn_ids = self.turn_ids;
+        log.fork_before = self.fork_before;
+        log.model = self.model;
+        log.in_flight = self.in_flight;
+        log.queued = self.queued;
+    }
+}
+#[derive(Clone)]
+pub(super) struct PersistedBaseline {
+    id: u64,
+    archive: ArchiveRef,
+    fingerprints: Vec<[u8; 32]>,
+    metadata: LogMetadata,
+}
+fn fingerprint(line: &ChatLine) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    // Length-prefix each field; avoid building or serializing megabyte strings.
+    fn field(hash: &mut Sha256, value: &[u8]) {
+        hash.update((value.len() as u64).to_le_bytes());
+        hash.update(value);
+    }
+    fn str_field(hash: &mut Sha256, value: &str) {
+        field(hash, value.as_bytes());
+    }
+    let mut hash = Sha256::new();
+    str_field(&mut hash, &line.role);
+    str_field(&mut hash, &line.text);
+    hash.update((line.references.len() as u64).to_le_bytes());
+    for r in &line.references {
+        match r {
+            ChatReference::Note(n) => {
+                hash.update([0]);
+                hash.update(n.id.to_le_bytes());
+                str_field(&mut hash, &n.title);
+                hash.update((n.start_line as u64).to_le_bytes());
+                hash.update((n.end_line as u64).to_le_bytes());
+                str_field(&mut hash, &n.text);
+            }
+            ChatReference::Project(p) => {
+                hash.update([1]);
+                hash.update(p.id.to_le_bytes());
+                str_field(&mut hash, &p.title);
+                str_field(&mut hash, &p.path);
+                str_field(&mut hash, &p.text);
+            }
+        }
+    }
+    if let Some(t) = &line.trace {
+        hash.update([1]);
+        for value in [
+            &t.call_id, &t.name, &t.subject, &t.args, &t.result, &t.state,
+        ] {
+            str_field(&mut hash, value);
+        }
+        if let Some(task) = &t.task {
+            hash.update([1]);
+            hash.update(task.id.to_le_bytes());
+            str_field(&mut hash, &task.title);
+            str_field(&mut hash, &task.status);
+        } else {
+            hash.update([0]);
+        }
+    } else {
+        hash.update([0]);
+    }
+    hash.finalize().into()
+}
+impl PersistedBaseline {
+    fn new(id: u64, archive: ArchiveRef, log: &ChatLog) -> Self {
+        Self {
+            id,
+            archive,
+            fingerprints: log.lines.iter().map(fingerprint).collect(),
+            metadata: LogMetadata::of(log),
+        }
+    }
+}
+#[derive(Serialize)]
+struct JournalDeltaRef<'a> {
+    ordinal: u32,
+    line_count: usize,
+    changed: Vec<(usize, &'a ChatLine)>,
+    metadata: Option<&'a LogMetadata>,
+}
+#[derive(Deserialize)]
+struct JournalDelta {
+    ordinal: u32,
+    line_count: usize,
+    changed: Vec<(usize, ChatLine)>,
+    metadata: Option<LogMetadata>,
+}
+fn read_archive(dir: &Path, id: u64, archive: &ArchiveRef) -> Result<ChatLog, String> {
+    let stored: StoredSession = read_json(&archive_path(dir, id, archive.generation))?;
+    if stored.id != id || stored.generation != archive.generation {
+        return Err("会话正文与索引不匹配，原文件保留".into());
+    }
+    let mut log = stored.log;
+    if archive.journal_bytes == 0 {
+        return Ok(log);
+    }
+    let file =
+        fs::File::open(journal_path(dir, id, archive.generation)).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() < archive.journal_bytes {
+        return Err("会话增量日志长度不足，原文件已保留".into());
+    }
+    let mut reader = BufReader::new(file.take(archive.journal_bytes));
+    let mut bytes = Vec::new();
+    for ordinal in 1..=archive.journal_records {
+        bytes.clear();
+        if reader
+            .read_until(b'\n', &mut bytes)
+            .map_err(|e| e.to_string())?
+            == 0
+            || bytes.last() != Some(&b'\n')
+        {
+            return Err("会话增量日志不完整".into());
+        }
+        let delta: JournalDelta = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if delta.ordinal != ordinal {
+            return Err("会话增量日志顺序不匹配".into());
+        }
+        log.lines.truncate(delta.line_count);
+        let mut previous = None;
+        for (index, line) in delta.changed {
+            if previous.is_some_and(|p| index <= p)
+                || index >= delta.line_count
+                || index > log.lines.len()
+            {
+                return Err("会话增量日志位置不匹配".into());
+            }
+            if index == log.lines.len() {
+                log.lines.push(line);
+            } else {
+                log.lines[index] = line;
+            }
+            previous = Some(index);
+        }
+        if log.lines.len() != delta.line_count {
+            return Err("会话增量日志缺少正文".into());
+        }
+        if let Some(meta) = delta.metadata {
+            meta.apply(&mut log);
+        }
+    }
+    if !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+        return Err("会话增量日志存在未识别的已提交记录".into());
+    }
+    Ok(log)
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     let f = fs::File::open(path).map_err(|e| e.to_string())?;
     serde_json::from_reader(BufReader::new(f)).map_err(|e| e.to_string())
@@ -299,12 +489,16 @@ fn validate_ids(
     Ok(())
 }
 fn validate_index(index: &HistoryIndex) -> Result<(), String> {
-    if index.version != 2
+    if !matches!(index.version, 2 | 3)
         || index.generation == 0
-        || index
-            .sessions
-            .iter()
-            .any(|s| s.archive.generation == 0 || s.archive.generation > index.generation)
+        || index.sessions.iter().any(|s| {
+            s.archive.generation == 0
+                || s.archive.generation > index.generation
+                || (s.archive.journal_bytes == 0) != (s.archive.journal_records == 0)
+                || s.archive.journal_bytes > MAX_JOURNAL_BYTES
+                || s.archive.journal_records > MAX_JOURNAL_RECORDS
+                || (index.version == 2 && s.archive.journal_bytes != 0)
+        })
     {
         return Err("不支持或损坏的会话索引".into());
     }
@@ -448,46 +642,134 @@ fn recover_draft(log: &ChatLog, id: u64, drafts: &mut HashMap<u64, SessionDraft>
         merge_queued_drafts(draft, log.queued.clone());
     }
 }
+const MAX_JOURNAL_RECORDS: u32 = 256;
+const MAX_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
+
 fn stage_session(
     dir: &Path,
     id: u64,
     last_activity: i64,
     log: &ChatLog,
+    streaming: Option<&str>,
     generation: u64,
+    previous: Option<&ArchiveRef>,
     drafts: &mut HashMap<u64, SessionDraft>,
-) -> Result<IndexEntry, String> {
-    let archive = if let Some(archive) = &log.archive {
-        // The queued draft has already been merged into the persisted index
-        // for an unselected session; loading it is not necessary to save.
-        archive.clone()
-    } else {
-        recover_draft(log, id, drafts);
+) -> Result<(IndexEntry, Option<PersistedBaseline>), String> {
+    if let Some(archive) = &log.archive {
+        return Ok((
+            IndexEntry {
+                id,
+                last_activity,
+                archive: archive.clone(),
+            },
+            None,
+        ));
+    }
+    recover_draft(log, id, drafts);
+    let metadata = LogMetadata::of(log);
+    // Borrow the durable transcript. Checkpoint projection only allocates
+    // the active streaming line, not the entire conversation.
+    let streaming = streaming.filter(|s| !s.is_empty()).map(|s| ChatLine {
+        role: "assistant".into(),
+        text: s.into(),
+        references: vec![],
+        trace: None,
+    });
+    let lines = || log.lines.iter().chain(streaming.as_ref());
+    let fingerprints: Vec<_> = lines().map(fingerprint).collect();
+    let mut archive = ArchiveRef {
+        generation,
+        title: session_title(log),
+        has_content: !fingerprints.is_empty() || log.has_native_or_legacy(),
+        interrupted: log.in_flight || !log.queued.is_empty(),
+        journal_bytes: 0,
+        journal_records: 0,
+    };
+    let cached = log.persistence.lock().map_err(|_| "会话增量缓存不可用")?;
+    let previous_baseline = cached
+        .as_ref()
+        .filter(|b| b.id == id && previous == Some(&b.archive));
+    // Cache misses occur on migration, fresh logs, or explicit replacement.
+    // Hydration eagerly records the exact on-disk state before crash recovery.
+    let mut wrote_snapshot = true;
+    if let Some(baseline) = previous_baseline {
+        let prior = &baseline.archive;
+        let changed: Vec<_> = lines()
+            .enumerate()
+            .filter(|(i, _)| baseline.fingerprints.get(*i) != fingerprints.get(*i))
+            .collect();
+        let meta_changed = metadata != baseline.metadata;
+        if changed.is_empty() && fingerprints.len() == baseline.fingerprints.len() && !meta_changed
+        {
+            archive = prior.clone();
+            wrote_snapshot = false;
+        } else if prior.journal_records < MAX_JOURNAL_RECORDS
+            && prior.journal_bytes < MAX_JOURNAL_BYTES
+        {
+            let delta = JournalDeltaRef {
+                ordinal: prior.journal_records + 1,
+                line_count: fingerprints.len(),
+                changed,
+                metadata: meta_changed.then_some(&metadata),
+            };
+            let mut bytes = serde_json::to_vec(&delta).map_err(|e| e.to_string())?;
+            bytes.push(b'\n');
+            let new_len = prior
+                .journal_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or("会话日志长度溢出")?;
+            // A very large rewrite or a bounded journal checkpoint gets a
+            // new immutable snapshot instead of building an unbounded log.
+            if new_len <= MAX_JOURNAL_BYTES {
+                super::storage::append_committed(
+                    &journal_path(dir, id, prior.generation),
+                    prior.journal_bytes,
+                    &bytes,
+                )?;
+                archive.generation = prior.generation;
+                archive.journal_bytes = new_len;
+                archive.journal_records = delta.ordinal;
+                wrote_snapshot = false;
+            }
+        }
+    }
+    drop(cached);
+    if wrote_snapshot {
+        // Only checkpoint/compaction rewrites full history.
+        let projected = streaming.map(|line| {
+            let mut copy = log.clone();
+            copy.lines.push(line);
+            copy
+        });
         super::storage::atomic_json_compact(
             &archive_path(dir, id, generation),
             &StoredSessionRef {
                 id,
                 generation,
-                log,
+                log: projected.as_ref().unwrap_or(log),
             },
         )?;
-        ArchiveRef {
-            generation,
-            title: session_title(log),
-            has_content: !log.lines.is_empty() || log.has_native_or_legacy(),
-            interrupted: log.in_flight || !log.queued.is_empty(),
-        }
-    };
-    Ok(IndexEntry {
+    }
+    let state = PersistedBaseline {
         id,
-        last_activity,
-        archive,
-    })
+        archive: archive.clone(),
+        fingerprints,
+        metadata,
+    };
+    Ok((
+        IndexEntry {
+            id,
+            last_activity,
+            archive,
+        },
+        Some(state),
+    ))
 }
 fn commit_history<'a>(
     dir: &Path,
     active_id: u64,
     next_id: u64,
-    sessions: impl IntoIterator<Item = (u64, i64, &'a ChatLog)>,
+    sessions: impl IntoIterator<Item = (u64, i64, &'a ChatLog, Option<&'a str>)>,
     mut drafts: HashMap<u64, SessionDraft>,
 ) -> Result<HistoryIndex, String> {
     let previous = read_index(dir)?;
@@ -504,27 +786,39 @@ fn commit_history<'a>(
         .map(|s| (s.id, s.archive.generation))
         .collect();
     let mut entries = Vec::new();
-    for (id, last_activity, log) in sessions {
+    let mut baselines = Vec::new();
+    for (id, last_activity, log, streaming) in sessions {
         // Never reference an uncommitted archived generation: if the index
         // vanished during this process, preserve memory and report a failure.
         if let Some(a) = &log.archive {
-            if !previous_refs.contains(&(id, a.generation)) {
+            if !previous
+                .as_ref()
+                .is_some_and(|old| old.sessions.iter().any(|s| s.id == id && &s.archive == a))
+            {
                 return Err("会话索引已变化，请重启后重试".into());
             }
         }
-        entries.push(stage_session(
+        let (entry, state) = stage_session(
             dir,
             id,
             last_activity,
             log,
+            streaming,
             generation,
+            previous
+                .as_ref()
+                .and_then(|old| old.sessions.iter().find(|s| s.id == id).map(|s| &s.archive)),
             &mut drafts,
-        )?);
+        )?;
+        entries.push(entry);
+        if let Some(state) = state {
+            baselines.push((log.persistence.clone(), state));
+        }
     }
     let ids: HashSet<_> = entries.iter().map(|s| s.id).collect();
     drafts.retain(|id, d| ids.contains(id) && d.has_content());
     let index = HistoryIndex {
-        version: 2,
+        version: 3,
         generation,
         active_id,
         next_id,
@@ -536,6 +830,13 @@ fn commit_history<'a>(
     // index is the commit point. Only after it succeeds can old files be removed.
     super::storage::sync_directory(&dir.join(SESSION_DIR))?;
     atomic_json(&dir.join(INDEX_FILE), &index)?;
+    // Publish the in-memory baseline only after the index commit. A failed
+    // index replacement leaves old fingerprints and committed prefix intact.
+    for (cache, state) in baselines {
+        if let Ok(mut baseline) = cache.lock() {
+            *baseline = Some(state);
+        }
+    }
     // If directory sync fails, don't discard any older data. The new index
     // remains valid and persisted, so treat cleanup as opportunistic.
     if super::storage::sync_directory(dir).is_ok() {
@@ -546,6 +847,7 @@ fn commit_history<'a>(
             .collect();
         for (id, old_generation) in previous_refs.difference(&committed_refs) {
             let _ = remove_if_present(&archive_path(dir, *id, *old_generation));
+            let _ = remove_if_present(&journal_path(dir, *id, *old_generation));
         }
     }
     Ok(index)
@@ -562,7 +864,7 @@ fn load_history_index(dir: &Path) -> Result<HistoryParts, String> {
     let all = sessions
         .iter()
         .chain(std::iter::once(&active))
-        .map(|s| (s.id, s.last_activity, &s.log));
+        .map(|s| (s.id, s.last_activity, &s.log, None));
     let index = commit_history(dir, active.id, next_id, all, drafts)?;
     Ok(split_index(index))
 }
@@ -588,11 +890,9 @@ fn recover_log(log: &mut ChatLog) {
 }
 fn hydrate_session(dir: &Path, mut session: ChatSession) -> Result<ChatSession, String> {
     if let Some(archive) = session.log.archive.take() {
-        let stored: StoredSession = read_json(&archive_path(dir, session.id, archive.generation))?;
-        if stored.id != session.id || stored.generation != archive.generation {
-            return Err("会话正文与索引不匹配，原文件保留".into());
-        }
-        session.log = stored.log;
+        session.log = read_archive(dir, session.id, &archive)?;
+        let baseline = PersistedBaseline::new(session.id, archive, &session.log);
+        session.log.persistence = Arc::new(Mutex::new(Some(baseline)));
         session.log.legacy |= session.log.legacy_protocol;
         session.log.legacy_protocol = false;
         recover_log(&mut session.log);
@@ -692,6 +992,10 @@ impl ChatPanel {
             || !self.references.is_empty()
             || !self.log.queued.is_empty()
             || self.drafts.values().any(SessionDraft::has_content)
+            || self
+                .background_runs
+                .values()
+                .any(|r| r.draft().has_content() || !r.log.queued.is_empty())
     }
     pub(super) fn persist_chat_for_restart(&mut self) -> bool {
         // No speculative history writes while the background loader owns
@@ -740,7 +1044,6 @@ impl ChatPanel {
         }
         // Only the current session and formerly active, not-yet-indexed
         // sessions need serialization. Other sessions are immutable references.
-        let checkpoint = self.log.in_flight.then(|| self.active_checkpoint());
         let current = SessionDraft {
             input: self.recall.persisted_input(&self.input),
             references: self.references.clone(),
@@ -751,27 +1054,61 @@ impl ChatPanel {
         } else {
             drafts.remove(&self.active_id);
         }
+        // Running background sessions retain their live data and draft. Their
+        // archived summaries are only toolbar entries, not writable data.
+        let parked: Vec<_> = self
+            .background_runs
+            .iter()
+            .filter(|(id, _)| **id != self.active_id)
+            .map(|(&id, run)| {
+                (
+                    id,
+                    run.last_activity,
+                    &run.log,
+                    run.streaming.as_str(),
+                    run.draft(),
+                )
+            })
+            .collect();
+        for (id, _, _, _, draft) in &parked {
+            if draft.has_content() {
+                drafts.insert(*id, draft.clone());
+            } else {
+                drafts.remove(id);
+            }
+        }
         let previous = self
             .sessions
             .iter()
-            .map(|s| (s.id, s.last_activity, &s.log));
+            .filter(|s| s.id != self.active_id && !self.background_runs.contains_key(&s.id))
+            .map(|s| (s.id, s.last_activity, &s.log, None));
+        let parked_previous = parked
+            .iter()
+            .map(|(id, time, log, streaming, _)| (*id, *time, *log, Some(*streaming)));
         let active = (
             self.active_id,
             self.last_activity,
-            checkpoint.as_ref().unwrap_or(&self.log),
+            &self.log,
+            self.log.in_flight.then_some(self.streaming.as_str()),
         );
         match commit_history(
             &self.dir,
-            self.active_id,
+            self.displayed_id_override.unwrap_or(self.active_id),
             self.next_id,
-            previous.chain(std::iter::once(active)),
+            previous
+                .chain(parked_previous)
+                .chain(std::iter::once(active)),
             drafts,
         ) {
             Ok(index) => {
-                let refs: HashMap<_, _> =
-                    index.sessions.iter().map(|s| (s.id, &s.archive)).collect();
+                let refs: HashMap<_, _> = index
+                    .sessions
+                    .iter()
+                    .map(|s| (s.id, (&s.archive, s.last_activity)))
+                    .collect();
                 for session in &mut self.sessions {
-                    if let Some(archive) = refs.get(&session.id) {
+                    if let Some((archive, last_activity)) = refs.get(&session.id) {
+                        session.last_activity = *last_activity;
                         session.log = ChatLog {
                             archive: Some((*archive).clone()),
                             ..ChatLog::default()
@@ -809,6 +1146,7 @@ impl ChatPanel {
         // Do not mutate any history during a worker run; keep the current session even
         // if its inactivity exceeds the limit. Unsaved drafts also remain accessible.
         if self.busy()
+            || !self.background_runs.is_empty()
             || self.log_error
             || self.settings_load_failed
             || self.history_loading()
@@ -855,10 +1193,13 @@ impl ChatPanel {
     pub(super) fn switch_to(&mut self, id: u64) {
         if self.history_loading()
             || self.history_selection_loading()
-            || self.busy()
             || self.log_error
             || id == self.active_id
         {
+            return;
+        }
+        if self.background_runs.contains_key(&id) {
+            self.switch_to_parked(id);
             return;
         }
         if let Some(chosen) = self.sessions.iter().find(|s| s.id == id).cloned() {
@@ -871,10 +1212,13 @@ impl ChatPanel {
     pub(super) fn switch_to_async(&mut self, id: u64, ctx: &eframe::egui::Context) {
         if self.history_loading()
             || self.history_selection_loading()
-            || self.busy()
             || self.log_error
             || id == self.active_id
         {
+            return;
+        }
+        if self.background_runs.contains_key(&id) {
+            self.switch_to_parked(id);
             return;
         }
         let Some(chosen) = self.sessions.iter().find(|s| s.id == id).cloned() else {
@@ -905,7 +1249,7 @@ impl ChatPanel {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("历史读取线程意外退出".into()),
         };
         self.history_selection = None;
-        if !self.busy() && !self.log_error {
+        if !self.log_error {
             self.choose_history_session(result);
         }
     }
@@ -915,7 +1259,7 @@ impl ChatPanel {
             self.focus_input = true;
             return;
         }
-        if self.busy() || self.log_error {
+        if self.log_error {
             return;
         }
         // An entirely empty conversation is already new; avoid meaningless history.
@@ -945,24 +1289,29 @@ impl ChatPanel {
         self.untouched_startup = false;
         self.recall.restore(&mut self.input);
         self.editing = None;
-        let old = ChatSession {
-            id: self.active_id,
-            last_activity: self.last_activity,
-            log: std::mem::take(&mut self.log),
-        };
-        let draft = SessionDraft {
-            input: std::mem::take(&mut self.input),
-            references: std::mem::take(&mut self.references),
-        };
-        if !old.log.lines.is_empty()
-            || old.log.has_native_or_legacy()
-            || !draft.input.is_empty()
-            || !draft.references.is_empty()
-        {
-            self.sessions.push(old);
-        }
-        if !draft.input.is_empty() || !draft.references.is_empty() {
-            self.drafts.insert(self.active_id, draft);
+        if self.busy() {
+            self.park_foreground();
+        } else {
+            self.stash_completed_foreground();
+            let old = ChatSession {
+                id: self.active_id,
+                last_activity: self.last_activity,
+                log: std::mem::take(&mut self.log),
+            };
+            let draft = SessionDraft {
+                input: std::mem::take(&mut self.input),
+                references: std::mem::take(&mut self.references),
+            };
+            if !old.log.lines.is_empty()
+                || old.log.has_native_or_legacy()
+                || !draft.input.is_empty()
+                || !draft.references.is_empty()
+            {
+                self.sessions.push(old);
+            }
+            if !draft.input.is_empty() || !draft.references.is_empty() {
+                self.drafts.insert(self.active_id, draft);
+            }
         }
         self.active_id = chosen.id;
         self.last_activity = chosen.last_activity;
@@ -979,6 +1328,7 @@ impl ChatPanel {
         self.status.clear();
         self.focus_input = true;
         self.input_ime = false;
+        self.restore_completed_foreground();
         self.cleanup_history(now_seconds());
         self.save_log();
     }
@@ -1142,8 +1492,14 @@ mod indexed_history_tests {
         assert!(panel.sessions[0].log.lines.is_empty());
 
         let committed = fs::read(dir.path().join(INDEX_FILE)).unwrap();
-        let next_path = archive_path(dir.path(), panel.active_id, current.generation + 1);
+        let active = current
+            .sessions
+            .iter()
+            .find(|s| s.id == panel.active_id)
+            .unwrap();
+        let next_path = journal_path(dir.path(), panel.active_id, active.archive.generation);
         fs::create_dir(&next_path).unwrap();
+        panel.log.lines[0].text.push_str(" changed");
         panel.input = "not yet saved".into();
         assert!(!panel.save_log());
         assert_eq!(fs::read(dir.path().join(INDEX_FILE)).unwrap(), committed);
@@ -1200,5 +1556,199 @@ mod indexed_history_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn long_transcript_appends_small_deltas_and_recovers_truncated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = ChatPanel::load(dir.path().to_owned());
+        for i in 0..300 {
+            panel.log.lines.push(ChatLine {
+                role: if i % 2 == 0 { "user" } else { "assistant" }.into(),
+                text: format!("{} {}", i, "long history ".repeat(1000)),
+                references: vec![],
+                trace: None,
+            });
+        }
+        assert!(panel.save_log());
+        let id = panel.active_id;
+        let first = read_index(dir.path()).unwrap().unwrap();
+        let first = first.sessions.iter().find(|s| s.id == id).unwrap();
+        let snapshot = archive_path(dir.path(), id, first.archive.generation);
+        let original = fs::read(&snapshot).unwrap();
+        // Modify an earlier line plus append a new one, ensuring sparse
+        // replacements don't lose or reserialize unrelated history.
+        panel.log.lines[10].text = "updated".into();
+        append_marker(&mut panel.log, "new streamed text");
+        assert!(panel.save_log());
+        let second = read_index(dir.path()).unwrap().unwrap();
+        let second = second.sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(second.archive.generation, first.archive.generation);
+        assert_eq!(second.archive.journal_records, 1);
+        assert!(second.archive.journal_bytes < 1000);
+        assert_eq!(fs::read(&snapshot).unwrap(), original);
+        let journal = journal_path(dir.path(), id, second.archive.generation);
+        // Crash between journal write and index commit: recovery reads only
+        // indexed bytes. Subsequent saves discard the uncommitted suffix.
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap()
+            .write_all(b"uncommitted partial")
+            .unwrap();
+        let recovered = load_sessions(dir.path());
+        assert!(!recovered.log_error);
+        assert_eq!(recovered.active.log.lines.len(), 301);
+        assert_eq!(recovered.active.log.lines[10].text, "updated");
+        assert_eq!(
+            recovered.active.log.lines.last().unwrap().text,
+            "new streamed text"
+        );
+        panel.log.lines[300].text.push_str(" finished");
+        assert!(panel.save_log());
+        let third = read_index(dir.path()).unwrap().unwrap();
+        let third = third.sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(third.archive.journal_records, 2);
+        assert_eq!(
+            fs::metadata(&journal).unwrap().len(),
+            third.archive.journal_bytes
+        );
+        let recovered = load_sessions(dir.path());
+        assert!(!recovered.log_error);
+        assert_eq!(
+            recovered.active.log.lines[300].text,
+            "new streamed text finished"
+        );
+        let before_draft = third.archive.clone();
+        panel.input = "draft only".into();
+        assert!(panel.save_log());
+        let fourth = read_index(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            fourth.sessions.iter().find(|s| s.id == id).unwrap().archive,
+            before_draft
+        );
+    }
+
+    #[test]
+    fn compaction_and_truncation_keep_exact_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = ChatPanel::load(dir.path().to_owned());
+        panel.log = user_log("starting");
+        assert!(panel.save_log());
+        let first = read_index(dir.path())
+            .unwrap()
+            .unwrap()
+            .sessions
+            .remove(0)
+            .archive;
+        for i in 0..=MAX_JOURNAL_RECORDS {
+            panel.log.lines[0].text = format!("replace {i}");
+            assert!(panel.save_log());
+        }
+        let index = read_index(dir.path()).unwrap().unwrap();
+        let entry = &index.sessions[0];
+        assert_ne!(entry.archive.generation, first.generation);
+        assert_eq!(entry.archive.journal_records, 0);
+        assert!(!archive_path(dir.path(), entry.id, first.generation).exists());
+        assert!(!journal_path(dir.path(), entry.id, first.generation).exists());
+        panel.log.lines.clear();
+        assert!(panel.save_log());
+        let loaded = load_sessions(dir.path());
+        assert!(!loaded.log_error);
+        assert!(loaded.active.log.lines.is_empty());
+    }
+
+    #[test]
+    fn corrupted_committed_delta_is_reported_without_overwriting_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = ChatPanel::load(dir.path().to_owned());
+        panel.log = user_log("original");
+        assert!(panel.save_log());
+        append_marker(&mut panel.log, "delta");
+        assert!(panel.save_log());
+        let index = read_index(dir.path()).unwrap().unwrap();
+        let entry = &index.sessions[0];
+        let journal = journal_path(dir.path(), entry.id, entry.archive.generation);
+        let bytes = fs::read(&journal).unwrap();
+        fs::write(&journal, &bytes[..bytes.len() - 1]).unwrap();
+        let failed = load_sessions(dir.path());
+        assert!(failed.log_error);
+        assert!(failed.active.log.archive.is_some());
+        assert_eq!(fs::read(&journal).unwrap(), &bytes[..bytes.len() - 1]);
+    }
+
+    #[test]
+    fn v2_snapshot_is_loaded_and_upgraded_on_first_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = ChatPanel::load(dir.path().to_owned());
+        panel.log = user_log("v2 snapshot");
+        assert!(panel.save_log());
+        let mut index = read_index(dir.path()).unwrap().unwrap();
+        index.version = 2;
+        atomic_json(&dir.path().join(INDEX_FILE), &index).unwrap();
+        drop(panel);
+        let mut loaded = ChatPanel::load(dir.path().to_owned());
+        assert_eq!(loaded.log.lines[0].text, "v2 snapshot");
+        append_marker(&mut loaded.log, "v3 delta");
+        assert!(loaded.save_log());
+        let index = read_index(dir.path()).unwrap().unwrap();
+        assert_eq!(index.version, 3);
+        assert_eq!(index.sessions[0].archive.journal_records, 1);
+        assert_eq!(
+            load_sessions(dir.path()).active.log.lines[1].text,
+            "v3 delta"
+        );
+    }
+
+    #[test]
+    fn parked_session_latest_stream_checkpoint_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = ChatPanel::load(dir.path().to_owned());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        panel.rx = Some(rx);
+        panel.log = user_log("parked user");
+        panel.log.in_flight = true;
+        panel.streaming = "initial partial".into();
+        let first = panel.active_id;
+        assert!(panel.save_log());
+        panel.new_session();
+        let second = panel.active_id;
+        assert_ne!(first, second);
+        panel.log = user_log("foreground user");
+        let parked = panel.background_runs.get_mut(&first).unwrap();
+        parked.streaming = "latest partial".into();
+        parked.log.queued.push(SessionDraft {
+            input: "parked queued".into(),
+            references: vec![],
+        });
+        assert!(panel.save_log());
+        let index = load_sessions(dir.path());
+        assert_eq!(index.active.id, second);
+        assert_eq!(index.active.log.lines[0].text, "foreground user");
+        let archived = index.sessions.into_iter().find(|s| s.id == first).unwrap();
+        let recovered = hydrate_session(dir.path(), archived).unwrap();
+        assert_eq!(recovered.log.lines[0].text, "parked user");
+        assert!(recovered
+            .log
+            .lines
+            .iter()
+            .any(|l| l.text == "latest partial"));
+        assert!(!recovered
+            .log
+            .lines
+            .iter()
+            .any(|l| l.text == "initial partial"));
+        assert_eq!(
+            recovered
+                .log
+                .lines
+                .iter()
+                .filter(|l| l.text == CRASH_INTERRUPTED)
+                .count(),
+            1
+        );
+        assert!(!recovered.log.in_flight && recovered.log.queued.is_empty());
+        assert_eq!(index.drafts[&first].input, "parked queued");
     }
 }

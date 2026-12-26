@@ -3,7 +3,7 @@ use super::bridge::{ToolRequest, WorkerEvent};
 use super::worker::safe_error;
 use crate::chat::{
     abbrev,
-    history::{append_marker, now_seconds, ChatLine, ChatLog, TaskCard, ToolTrace},
+    history::{append_marker, now_seconds, ChatLine, TaskCard, ToolTrace},
     ChatPanel,
 };
 use serde_json::Value;
@@ -97,20 +97,7 @@ impl ChatPanel {
         self.log.queued.len()
     }
     pub fn has_pending_approval(&self) -> bool {
-        !self.pending.is_empty()
-    }
-    // UI cache contains only events already received. Codex owns native history.
-    pub(in crate::chat) fn active_checkpoint(&self) -> ChatLog {
-        let mut log = self.log.clone();
-        if !self.streaming.is_empty() {
-            log.lines.push(ChatLine {
-                role: "assistant".into(),
-                text: self.streaming.clone(),
-                references: vec![],
-                trace: None,
-            });
-        }
-        log
+        self.pending.iter().any(|r| !r.reply.is_closed())
     }
     fn flush_text(&mut self, complete: Option<String>) {
         let text = match complete {
@@ -178,6 +165,8 @@ impl ChatPanel {
         }
     }
     fn finish_worker(&mut self, error: Option<String>) {
+        self.run_diagnostics.finish(error.as_deref());
+        self.run_full_access = None;
         self.flush_text(None);
         self.mark_running_tools_interrupted();
         self.log.in_flight = false;
@@ -193,10 +182,39 @@ impl ChatPanel {
         self.return_queued_to_draft();
     }
     pub fn take_ready(&mut self) -> Vec<ToolRequest> {
-        std::mem::take(&mut self.ready)
+        let mut ready = std::mem::take(&mut self.ready);
+        for run in self.background_runs.values_mut() {
+            ready.append(&mut run.ready);
+        }
+        ready.retain(|r| !r.reply.is_closed());
+        ready
     }
     fn apply_event(&mut self, event: WorkerEvent, updating: bool) -> bool {
         match event {
+            WorkerEvent::RunDiagnostic(event) => {
+                self.run_diagnostics.apply(event);
+                false
+            }
+            WorkerEvent::ModelCatalog(models) => {
+                if self.displayed_id_override.is_none() {
+                    self.native_models = models;
+                }
+                false
+            }
+            WorkerEvent::ToolOutput { call_id, output } => {
+                if let Some(trace) = self
+                    .log
+                    .lines
+                    .iter_mut()
+                    .rev()
+                    .filter_map(|l| l.trace.as_mut())
+                    .find(|t| t.call_id == call_id && t.state == "running")
+                {
+                    trace.result = abbrev(&output, 16000);
+                    self.checkpoint_dirty = true;
+                }
+                false
+            }
             WorkerEvent::Metrics(update) => {
                 self.metrics
                     .apply(update, self.log.native_thread.as_deref());
@@ -265,7 +283,10 @@ impl ChatPanel {
                     req.finish(Err("用户取消".into()));
                 } else if !self.save_log() {
                     req.finish(Err("无法保存会话检查点，操作已取消".into()));
-                } else if req.op.requires_approval(self.settings.full_access) {
+                } else if req
+                    .op
+                    .requires_approval(self.run_full_access.unwrap_or(self.settings.full_access))
+                {
                     self.pending.push_back(req);
                     self.status = "等待确认操作".into();
                     self.visible = true;
@@ -276,7 +297,13 @@ impl ChatPanel {
             }
             WorkerEvent::Done(error) => {
                 if let Some(e) = error.as_ref().filter(|e| e.as_str() != "已停止") {
-                    crate::diagnostics::record_error(&self.dir, "Codex 执行", e, &[]);
+                    self.run_diagnostics.finish(Some(e));
+                    crate::diagnostics::record_error(
+                        &self.dir,
+                        "Codex 执行",
+                        &self.run_diagnostics.report(),
+                        &[],
+                    );
                 }
                 let failed = error.is_some();
                 self.finish_worker(error);
@@ -293,11 +320,17 @@ impl ChatPanel {
         self.poll_startup();
         let now = now_seconds();
         if now >= self.next_cleanup_at {
-            if !self.busy() && self.log_save_failed {
+            if !self.any_busy() && self.log_save_failed {
                 self.save_log();
             }
             self.cleanup_history(now);
         }
+        self.poll_active_events();
+        self.poll_background();
+    }
+    pub(in crate::chat) fn poll_active_events(&mut self) {
+        self.pending.retain(|r| !r.reply.is_closed());
+        self.ready.retain(|r| !r.reply.is_closed());
         let mut checkpoint = false;
         for _ in 0..256 {
             let event = match self.rx.as_ref().map(|r| r.try_recv()) {
@@ -367,7 +400,11 @@ impl ChatPanel {
             // fields or a bounded first line of an error string. Never copy
             // full result objects, rows or successful tool payloads.
             let cause = tool_failure_cause(&result);
-            let detail = format!("工具 {} 返回失败：{}", tool_name(&name), cause);
+            let detail = format!(
+                "工具 {} 返回失败：{}",
+                tool_name(&name),
+                crate::chat::run_diagnostics::categorized_error(&cause)
+            );
             crate::diagnostics::record_error(&self.dir, "AI 工具调用", &detail, &[]);
         }
         let ending = if failed { "未完成" } else { "已完成" };
@@ -400,7 +437,9 @@ impl ChatPanel {
         let line = &mut self.log.lines[idx];
         line.text = self.status.clone();
         let trace = line.trace.as_mut().unwrap();
-        trace.result = abbrev(&result, 10000);
+        if !result.is_empty() {
+            trace.result = abbrev(&result, 16000);
+        }
         trace.state = if failed {
             "failed".into()
         } else {

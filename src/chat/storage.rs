@@ -47,3 +47,28 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), String> {
         Ok(())
     }
 }
+
+/// Append one record to the index-committed journal prefix. Any trailing bytes
+/// from a failed index replacement are uncommitted and removed before retry.
+pub(super) fn append_committed(path: &Path, committed: u64, bytes: &[u8]) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len < committed {
+        return Err("会话增量日志长度不足，原文件已保留".into());
+    }
+    if len != committed {
+        file.set_len(committed).map_err(|e| e.to_string())?;
+    }
+    file.seek(SeekFrom::Start(committed))
+        .map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
+}

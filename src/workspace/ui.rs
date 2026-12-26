@@ -111,6 +111,8 @@ impl RightWorkspace {
                                 }
                             }
                         });
+                        ui.add_space(18.);
+                        self.backup.show(ui, chat.any_busy());
                     }
                     Category::Ai=>{
                         ui.horizontal(|ui|{

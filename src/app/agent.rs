@@ -6,6 +6,7 @@ impl TodoApp {
         use serde_json::json;
         match op {
             ToolOp::ApproveNative { .. } => Ok(json!({"approved":true})),
+            ToolOp::NativeInput { .. } => Err("需要用户明确输入".into()),
             ToolOp::ListNotes { query } => self.notes.agent_list(&query),
             ToolOp::ReadNote { id } => self.notes.agent_read(id),
             ToolOp::WriteNote { id, title, body } => self.notes.agent_write(id, title, body),

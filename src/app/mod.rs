@@ -15,6 +15,7 @@ pub(crate) struct TodoApp {
     pub(crate) chat: ChatPanel,
     pub(crate) right: RightWorkspace,
     pub(crate) updates: updater::UpdateUi,
+    pub(crate) restore_blocked: Option<String>,
 }
 impl TodoApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -44,6 +45,7 @@ impl TodoApp {
             chat,
             right,
             updates,
+            restore_blocked: None,
         }
     }
 }
@@ -62,5 +64,6 @@ pub(crate) fn test_app(
         chat: ChatPanel::load(dir.clone()),
         right: RightWorkspace::default(),
         updates: updater::UpdateUi::default(),
+        restore_blocked: None,
     }
 }

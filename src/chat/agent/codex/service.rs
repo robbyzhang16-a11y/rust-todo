@@ -67,6 +67,11 @@ impl CodexService {
                                     Some("Codex 适配线程异常；操作可能已执行，请核实。".into())
                                 }
                             };
+                            bridge.emit(WorkerEvent::RunDiagnostic(
+                                crate::chat::run_diagnostics::RunDiagnosticEvent::finished(
+                                    error.as_deref(),
+                                ),
+                            ));
                             bridge.emit(WorkerEvent::Done(error));
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {

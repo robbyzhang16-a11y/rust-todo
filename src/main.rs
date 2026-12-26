@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+mod backup;
 mod chat;
 mod diagnostics;
 mod notes;
@@ -59,6 +60,12 @@ fn main() -> eframe::Result<()> {
         .parent()
         .unwrap_or(std::path::Path::new("."))
         .to_path_buf();
+    if let Err(error) = backup::recover(&data_dir) {
+        show_startup_error(&format!(
+            "恢复未完成，为保护数据暂不启动应用。请检查存储空间后重试。\n{error}"
+        ));
+        return Ok(());
+    }
     diagnostics::install_panic_hook(data_dir.clone());
     let result = eframe::run_native(
         "Rust Todo",

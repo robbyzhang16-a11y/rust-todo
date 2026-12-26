@@ -3,6 +3,7 @@ use crate::theme::TEXT;
 use eframe::egui::{self, TextEdit};
 
 /// Intercept an unmodified Up/Down only at the corresponding visual edge.
+#[cfg(test)]
 pub(super) fn recall_input(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -10,7 +11,23 @@ pub(super) fn recall_input(
     messages: &[String],
     composing: bool,
 ) {
-    let id = egui::Id::new("ai-chat-message");
+    recall_input_with_id(
+        ui,
+        text,
+        recall,
+        messages,
+        composing,
+        egui::Id::new("ai-chat-message"),
+    );
+}
+pub(super) fn recall_input_with_id(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    recall: &mut crate::chat::composer::Recall,
+    messages: &[String],
+    composing: bool,
+    id: egui::Id,
+) {
     if composing || !ui.memory(|m| m.has_focus(id)) {
         return;
     }
@@ -77,6 +94,7 @@ pub(super) fn recall_input(
         }
     }
 }
+#[cfg(test)]
 pub(in crate::chat) fn chat_input(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -85,7 +103,25 @@ pub(in crate::chat) fn chat_input(
     focus: &mut bool,
     has_reference: bool,
 ) -> bool {
-    let id = egui::Id::new("ai-chat-message");
+    chat_input_with_id(
+        ui,
+        text,
+        enabled,
+        ime,
+        focus,
+        has_reference,
+        egui::Id::new("ai-chat-message"),
+    )
+}
+pub(super) fn chat_input_with_id(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    enabled: bool,
+    ime: &mut bool,
+    focus: &mut bool,
+    has_reference: bool,
+    id: egui::Id,
+) -> bool {
     let focused = ui.memory(|m| m.has_focus(id));
     let mut composing = *ime;
     let mut ime_event = false;

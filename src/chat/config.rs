@@ -20,6 +20,7 @@ pub(super) const SETTINGS_FILE: &str = "codex-settings.json";
 pub(super) struct Settings {
     pub(super) codex_path: String,
     pub(super) model: String,
+    pub(super) effort: String,
     pub(super) system_prompt: String,
     pub(super) full_access: bool,
     pub(super) history_days: u32,
@@ -29,6 +30,7 @@ impl Default for Settings {
         Self {
             codex_path: String::new(),
             model: String::new(),
+            effort: String::new(),
             system_prompt: default_system_prompt(),
             // Legacy Full Access authorized only named app/MCP tools. Codex can
             // execute native shell commands, so require an explicit new choice.
@@ -41,6 +43,9 @@ impl Settings {
     pub(super) fn validate(&self) -> Result<(), String> {
         if self.codex_path.contains(['\r', '\n', '\0']) || self.model.contains(['\r', '\n', '\0']) {
             return Err("Codex 路径或模型名称无效".into());
+        }
+        if self.effort.len() > 128 || self.effort.contains(['\r', '\n', '\0']) {
+            return Err("推理强度无效".into());
         }
         if self.system_prompt.len() > 128 * 1024 {
             return Err("系统提示语过长".into());

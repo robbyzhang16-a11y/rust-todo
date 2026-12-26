@@ -35,6 +35,15 @@ pub struct NoteWorkspace {
     menu_excerpt: Option<NoteExcerpt>,
 }
 impl NoteWorkspace {
+    pub(crate) fn validate_backup(path: &std::path::Path) -> Result<(), String> {
+        NoteDb::load(path).map(|_| ())
+    }
+    pub(crate) fn prepare_backup(&mut self, restoring: bool) -> bool {
+        (restoring || !self.load_failed)
+            && self.confirm_delete.is_none()
+            && (self.rename_tab.is_none() || valid_note_title(&self.rename_text))
+            && self.flush()
+    }
     pub fn load(path: PathBuf) -> Self {
         match NoteDb::load(&path) {
             Ok(db) => Self {
