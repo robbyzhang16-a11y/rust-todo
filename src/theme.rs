@@ -23,7 +23,7 @@ pub(crate) fn action_button(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).color(Color32::WHITE).size(13.))
         .fill(BLUE)
         .stroke(Stroke::NONE)
-        .corner_radius(5)
+        .corner_radius(6)
 }
 pub(crate) fn quiet_button(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).color(MUTED).size(13.)).frame(false)
@@ -108,13 +108,13 @@ pub(crate) fn configure(ctx: &Context) -> bool {
         w.weak_bg_fill = fill;
         w.bg_stroke = Stroke::new(1_f32, border);
         w.fg_stroke = Stroke::new(1_f32, fg);
-        w.corner_radius = egui::CornerRadius::same(5);
+        w.corner_radius = egui::CornerRadius::same(6);
         w.expansion = 0.;
     }
     style.visuals = v;
     style.spacing.item_spacing = Vec2::new(8., 6.);
-    style.spacing.interact_size = Vec2::new(38., 28.);
-    style.spacing.button_padding = Vec2::new(8., 4.);
+    style.spacing.interact_size = Vec2::new(38., 30.);
+    style.spacing.button_padding = Vec2::new(9., 4.);
     style
         .text_styles
         .insert(egui::TextStyle::Body, FontId::proportional(13.5));

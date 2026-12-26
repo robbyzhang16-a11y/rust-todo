@@ -16,6 +16,7 @@ pub(crate) struct TodoApp {
     pub(crate) right: RightWorkspace,
     pub(crate) updates: updater::UpdateUi,
     pub(crate) restore_blocked: Option<String>,
+    pub(crate) nav_compact: bool,
 }
 impl TodoApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -46,6 +47,7 @@ impl TodoApp {
             right,
             updates,
             restore_blocked: None,
+            nav_compact: false,
         }
     }
 }
@@ -65,5 +67,6 @@ pub(crate) fn test_app(
         right: RightWorkspace::default(),
         updates: updater::UpdateUi::default(),
         restore_blocked: None,
+        nav_compact: false,
     }
 }

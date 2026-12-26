@@ -4,9 +4,7 @@ use super::super::{
     ProjectExcerpt, ProjectPanel, TreeAction,
 };
 use crate::theme::{heading, quiet_button, BLUE, HOVER, MUTED, SELECT_ROW, TEXT};
-use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Vec2,
-};
+use eframe::egui::{self, Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashMap;
 
 impl ProjectPanel {
@@ -80,10 +78,13 @@ impl ProjectPanel {
         let mut create = false;
         let mut paste_root = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("项目").font(heading(15.)).color(TEXT));
+            ui.label(RichText::new("项目").font(heading(16.)).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 create = ui
-                    .add_enabled(!self.load_failed, quiet_button("＋"))
+                    .add_enabled(
+                        !self.load_failed,
+                        quiet_button("＋").min_size(Vec2::new(25., 29.)),
+                    )
                     .on_hover_text("新建项目")
                     .clicked();
                 if self.clipboard.is_some() {
@@ -104,7 +105,18 @@ impl ProjectPanel {
         if !self.clipboard_notice.is_empty() {
             ui.label(RichText::new(&self.clipboard_notice).size(11.).color(MUTED));
         }
-        let action = self.draw_tree(ui, Area::Projects, max_height - 60.);
+        let tree_height = (max_height - 76.).max(55.);
+        let action = self.draw_tree(ui, Area::Projects, tree_height);
+        if max_height > 250. {
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.label(
+                    RichText::new("Ctrl+Q  添加节点到 AI")
+                        .size(11.)
+                        .color(MUTED),
+                );
+                ui.separator();
+            });
+        }
         action.and_then(|a| self.tree_action(a, ui.ctx()))
     }
 }
@@ -124,14 +136,18 @@ fn tree_row(
     has_clip: bool,
     parent: Option<u64>,
 ) -> Option<TreeAction> {
-    let width = ui.available_width().max(40.);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 31.), Sense::hover());
-    let indent = (depth as f32 * 16.).min((width - 78.).max(0.));
+    let width = ui.available_width().max(1.);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 32.), Sense::hover());
+    let menu_w = if selected && width >= 100. { 25. } else { 0. };
+    let indent = (depth as f32 * 16.).min((width - 78. - menu_w).max(0.));
     let chevron = Rect::from_min_size(
         r.left_top() + Vec2::new(indent + 2., 0.),
-        Vec2::new(17., 31.),
+        Vec2::new(17., 32.),
     );
-    let content = Rect::from_min_max(egui::pos2(chevron.right(), r.top()), r.right_bottom());
+    let content = Rect::from_min_max(
+        egui::pos2(chevron.right().min(r.right() - menu_w), r.top()),
+        egui::pos2(r.right() - menu_w, r.bottom()),
+    );
     let response = ui.interact(content, row_id(t), Sense::click());
     let arrow =
         has_children.then(|| ui.interact(chevron, row_id(t).with("expand"), Sense::click()));
@@ -168,16 +184,16 @@ fn tree_row(
     p.line_segment([c + Vec2::new(-7., -7.), c + Vec2::new(-1., -7.)], stroke);
     p.line_segment([c + Vec2::new(-1., -7.), c + Vec2::new(1., -4.)], stroke);
     let title_rect = Rect::from_min_max(content.min + Vec2::new(24., 0.), content.max);
-    p.with_clip_rect(title_rect).text(
-        title_rect.left_center(),
-        Align2::LEFT_CENTER,
+    super::properties::clipped_text(
+        ui,
+        title_rect,
         title,
+        if selected { BLUE } else { TEXT },
         if selected {
             heading(13.)
         } else {
             FontId::proportional(13.)
         },
-        if selected { BLUE } else { TEXT },
     );
     let mut action = None;
     if arrow.as_ref().is_some_and(|a| a.clicked()) {
@@ -186,7 +202,7 @@ fn tree_row(
         response.request_focus();
         action = Some(TreeAction::Select(t));
     }
-    response.clone().context_menu(|ui| {
+    let mut menu = |ui: &mut egui::Ui| {
         if t.area == Area::Projects
             && ui
                 .add(egui::Button::new("添加到 AI").shortcut_text("Ctrl+Q"))
@@ -262,7 +278,19 @@ fn tree_row(
                 ui.close_menu();
             }
         }
-    });
+    };
+    response.clone().context_menu(&mut menu);
+    if menu_w > 0. {
+        let rect = Rect::from_min_max(egui::pos2(r.right() - menu_w, r.top()), r.right_bottom());
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(row_id(t).with("more"))
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.set_clip_rect(ui.clip_rect().intersect(rect));
+        child.menu_button(RichText::new("···").color(BLUE).size(15.), &mut menu);
+    }
     response.on_hover_text(title);
     action
 }

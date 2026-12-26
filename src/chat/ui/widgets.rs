@@ -18,6 +18,25 @@ pub(super) enum Icon {
     Send,
     Stop,
 }
+/// Flat, compact dock action; popup content keeps the ordinary egui menu.
+pub(super) fn flat_menu<R>(
+    ui: &mut egui::Ui,
+    title: impl Into<egui::WidgetText>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = Vec2::new(5., 3.);
+        ui.spacing_mut().interact_size.y = 24.;
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        w.inactive.bg_stroke = Stroke::NONE;
+        w.hovered.bg_stroke = Stroke::NONE;
+        w.open.bg_stroke = Stroke::NONE;
+        ui.menu_button(title, add_contents)
+    })
+    .inner
+}
+
 pub(super) fn chat_icon(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -83,6 +102,32 @@ pub(super) fn chat_icon(
     }
     response.on_hover_text(hint)
 }
+pub(super) fn paint_attachment(ui: &egui::Ui, rect: Rect) {
+    let c = rect.center();
+    let points = [
+        (-1., -4.),
+        (3., -8.),
+        (6., -8.),
+        (8., -6.),
+        (8., -3.),
+        (-2., 7.),
+        (-5., 8.),
+        (-8., 5.),
+        (-8., 2.),
+        (2., -8.),
+    ];
+    let points = points
+        .into_iter()
+        .map(|(x, y)| c + Vec2::new(x * 0.72, y * 0.72))
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(1.4_f32, MUTED)));
+    ui.painter().line_segment(
+        [c + Vec2::new(-3., 2.), c + Vec2::new(3., -4.)],
+        Stroke::new(1.4_f32, MUTED),
+    );
+}
+
 pub(super) fn paint_note_icon(ui: &mut egui::Ui, color: Color32) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(14., 18.), Sense::hover());
     let c = r.center();
@@ -132,11 +177,17 @@ fn render_user_message(
                 .x
         })
         .fold(0_f32, f32::max);
-    let width = text_width.max(ref_width).max(64.).min(m);
+    let min_width = (if available >= 700. {
+        available * 0.39
+    } else {
+        available * 0.60
+    })
+    .max(64.);
+    let width = text_width.max(ref_width).max(min_width).min(m);
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.x = 4.;
         let bubble = Frame::new()
-            .fill(Color32::from_rgb(241, 243, 245))
+            .fill(Color32::from_rgb(231, 240, 250))
             .corner_radius(9)
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
@@ -260,7 +311,7 @@ pub(super) fn activity_group(
         FontId::proportional(11.),
         status_color,
     );
-    let c = r.right_center() - Vec2::new(6., 0.);
+    let c = r.right_center() - Vec2::new(14., 0.);
     let dir = if expanded { -1. } else { 1. };
     p.line_segment(
         [c + Vec2::new(-3., -2. * dir), c + Vec2::new(0., 2. * dir)],
@@ -278,9 +329,10 @@ pub(super) fn tool_row(
     t: &ToolTrace,
     expanded: bool,
     has_details: bool,
+    duration: Option<&str>,
 ) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(1.), 22.),
+        Vec2::new(ui.available_width().max(1.), 31.),
         if has_details {
             Sense::click()
         } else {
@@ -291,7 +343,8 @@ pub(super) fn tool_row(
     if response.hovered() {
         p.rect_filled(r, 5., BG);
     }
-    let c = r.left_center() + Vec2::new(8., 0.);
+    p.rect_stroke(r, 5., Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
+    let c = r.left_center() + Vec2::new(15., 0.);
     let (icon_color, icon_bg, status) = match t.state.as_str() {
         "completed" => (
             Color32::from_rgb(65, 126, 82),
@@ -319,8 +372,8 @@ pub(super) fn tool_row(
         format!("{} · {}", tool_name(&t.name), t.subject)
     };
     let text_rect = Rect::from_min_max(
-        r.min + Vec2::new(22., 0.),
-        egui::pos2((r.right() - 78.).max(r.left() + 22.), r.bottom()),
+        r.min + Vec2::new(29., 0.),
+        egui::pos2((r.right() - 88.).max(r.left() + 29.), r.bottom()),
     );
     p.with_clip_rect(text_rect).text(
         text_rect.left_center(),
@@ -330,11 +383,19 @@ pub(super) fn tool_row(
         MUTED,
     );
     p.text(
-        r.right_center() - Vec2::new(if has_details { 17. } else { 3. }, 0.),
+        r.right_center() - Vec2::new(if has_details { 28. } else { 10. }, 0.),
         Align2::RIGHT_CENTER,
-        status,
+        if t.state == "completed" {
+            duration.unwrap_or(status)
+        } else {
+            status
+        },
         FontId::proportional(11.),
-        icon_color,
+        if t.state == "completed" {
+            MUTED
+        } else {
+            icon_color
+        },
     );
     if has_details {
         let c = r.right_center() - Vec2::new(6., 0.);

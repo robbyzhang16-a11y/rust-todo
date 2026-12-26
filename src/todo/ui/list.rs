@@ -11,10 +11,12 @@ use eframe::egui::{
 impl TodoWorkspace {
     fn filter_sort(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().interact_size.y = 32.;
+            ui.spacing_mut().interact_size.y = 34.;
+            let half = ((ui.available_width() - 42.) / 2.).clamp(30., 103.);
             ComboBox::from_id_salt("sort")
                 .icon(chevron)
-                .width(103.)
+                .width(half)
+                .truncate()
                 .selected_text(self.sort.label())
                 .show_ui(ui, |ui| {
                     for s in [Sort::Due, Sort::Priority, Sort::Newest] {
@@ -27,7 +29,8 @@ impl TodoWorkspace {
                 || self.status_filter != StatusFilter::default();
             ComboBox::from_id_salt("extra-filter")
                 .icon(chevron)
-                .width(78.)
+                .width(half.min(90.))
+                .truncate()
                 .selected_text(if extra {
                     "筛选 · 已启用"
                 } else {
@@ -55,13 +58,13 @@ impl TodoWorkspace {
         &mut self,
         ctx: &Context,
         now: DateTime<Local>,
-        updates: &mut crate::updater::UpdateUi,
+        _updates: &mut crate::updater::UpdateUi,
     ) {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(28, 24)),
+                    .inner_margin(egui::Margin::symmetric(22, 12)),
             )
             .show(ctx, |ui| {
                 let mut rows: Vec<Task> = self
@@ -97,21 +100,21 @@ impl TodoWorkspace {
                     }
                     .then(a.id.cmp(&b.id))
                 });
-                let compact = ui.available_width() < 485.;
-                ui.horizontal(|ui| {
-                    row_text(ui, "任务列表", 77., 32., heading(18.), TEXT);
+                let compact = ui.available_width() < 540.;
+                ui.horizontal_wrapped(|ui| {
+                    row_text(ui, "任务列表", 82., 34., heading(20.), TEXT);
                     row_text(
                         ui,
                         &format!("{} 项", rows.len()),
-                        52.,
-                        32.,
+                        38.,
+                        34.,
                         FontId::proportional(12.),
                         MUTED,
                     );
                     if ui
                         .add_enabled(
                             !self.load_failed,
-                            action_button("＋ 新建任务").min_size(Vec2::new(108., 32.)),
+                            action_button("＋ 新建任务").min_size(Vec2::new(108., 34.)),
                         )
                         .clicked()
                     {
@@ -126,21 +129,15 @@ impl TodoWorkspace {
                 }
                 ui.separator();
                 let w = ui.available_width();
-                let widths = columns(w);
+                let widths = columns((w - 10.).max(20.));
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 31.), Sense::hover());
                 let p = ui.painter();
                 p.line_segment(
                     [r.left_bottom(), r.right_bottom()],
                     Stroke::new(1_f32, LINE),
                 );
-                for (offset, label) in [
-                    (32., "任务名称"),
-                    (widths.0, "负责人"),
-                    (widths.1, "状态"),
-                    (widths.2, "优先级"),
-                    (widths.3, "截止时间"),
-                ] {
-                    p.text(
+                for (offset, label) in widths.headers() {
+                    p.with_clip_rect(r).text(
                         r.left_center() + Vec2::new(offset, 0.),
                         Align2::LEFT_CENTER,
                         label,
@@ -153,7 +150,7 @@ impl TodoWorkspace {
                 egui::ScrollArea::vertical()
                     .id_salt("tasks")
                     .auto_shrink([false, true])
-                    .max_height((ui.available_height() - 62.).max(100.))
+                    .max_height((ui.available_height() - 42.).max(40.))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.;
                         if rows.is_empty() {
@@ -181,8 +178,10 @@ impl TodoWorkspace {
                         for task in &rows {
                             let width = ui.available_width();
                             let cols = widths;
-                            let (r, response) =
-                                ui.allocate_exact_size(Vec2::new(width, 52.), Sense::click());
+                            let (r, response) = ui.allocate_exact_size(
+                                Vec2::new(width, if cols.stacked { 56. } else { 44. }),
+                                Sense::click(),
+                            );
                             let active = self.draft.as_ref().is_some_and(|d| d.task.id == task.id);
                             let p = ui.painter();
                             if active || response.hovered() {
@@ -219,14 +218,20 @@ impl TodoWorkspace {
                                     egui::StrokeKind::Inside,
                                 );
                             }
-                            let title_rect = Rect::from_min_max(
-                                r.min + Vec2::new(32., 0.),
-                                egui::pos2(r.left() + cols.0 - 8., r.bottom()),
-                            );
-                            let tp = p.with_clip_rect(title_rect);
-                            tp.text(
-                                title_rect.left_center(),
-                                Align2::LEFT_CENTER,
+                            let title_rect = if cols.stacked {
+                                Rect::from_min_max(
+                                    r.min + Vec2::new(32., 1.),
+                                    egui::pos2(r.left() + cols.width - 2., r.top() + 29.),
+                                )
+                            } else {
+                                Rect::from_min_max(
+                                    r.min + Vec2::new(32., 0.),
+                                    egui::pos2(r.left() + cols.title_end - 7., r.bottom()),
+                                )
+                            };
+                            paint_cell(
+                                p,
+                                title_rect,
                                 &task.title,
                                 if active {
                                     heading(14.)
@@ -239,73 +244,78 @@ impl TodoWorkspace {
                                     TEXT
                                 },
                             );
-                            let owner_rect = Rect::from_min_max(
-                                egui::pos2(r.left() + cols.0, r.top()),
-                                egui::pos2(r.left() + cols.1 - 8., r.bottom()),
-                            );
-                            p.with_clip_rect(owner_rect).text(
-                                owner_rect.left_center(),
-                                Align2::LEFT_CENTER,
-                                if task.assignee.is_empty() {
-                                    "—"
-                                } else {
-                                    &task.assignee
-                                },
-                                FontId::proportional(13.),
-                                if task.assignee.is_empty() {
-                                    MUTED
-                                } else {
-                                    TEXT
-                                },
-                            );
-                            let (fg, bg) = color(task.status);
-                            let badge = Rect::from_min_size(
-                                egui::pos2(r.left() + cols.1, r.center().y - 12.),
-                                Vec2::new(
-                                    (if task.status == Status::Doing || task.status == Status::Done
-                                    {
-                                        75_f32
+                            if let Some((start, end)) = cols.owner {
+                                let owner_rect = Rect::from_min_max(
+                                    egui::pos2(r.left() + start, r.top()),
+                                    egui::pos2(r.left() + end - 7., r.bottom()),
+                                );
+                                paint_cell(
+                                    p,
+                                    owner_rect,
+                                    if task.assignee.is_empty() {
+                                        "—"
                                     } else {
-                                        58_f32
-                                    })
-                                    .min((cols.2 - cols.1 - 4.).max(40.)),
-                                    24.,
-                                ),
-                            );
-                            p.rect_filled(badge, 4., bg);
-                            p.text(
+                                        &task.assignee
+                                    },
+                                    FontId::proportional(13.),
+                                    MUTED,
+                                );
+                            }
+                            let (fg, bg) = color(task.status);
+                            let badge = if cols.stacked {
+                                Rect::from_min_size(
+                                    egui::pos2(r.left() + 32., r.top() + 30.),
+                                    Vec2::new((cols.width - 35.).clamp(1., 68.), 22.),
+                                )
+                            } else {
+                                Rect::from_min_size(
+                                    egui::pos2(r.left() + cols.status.0, r.center().y - 12.),
+                                    Vec2::new(
+                                        (cols.status.1 - cols.status.0 - 5.).clamp(1., 68.),
+                                        24.,
+                                    ),
+                                )
+                            };
+                            p.with_clip_rect(r).rect_filled(badge, 4., bg);
+                            p.with_clip_rect(badge.intersect(r)).text(
                                 badge.center(),
                                 Align2::CENTER_CENTER,
                                 task.status.label(),
                                 FontId::proportional(12.),
                                 fg,
                             );
-                            let (fg, bg) = priority_color(task.priority);
-                            let tag = Rect::from_min_size(
-                                egui::pos2(r.left() + cols.2, r.center().y - 12.),
-                                Vec2::new(38., 24.),
-                            );
-                            p.rect_filled(tag, 4., bg);
-                            p.text(
-                                tag.center(),
-                                Align2::CENTER_CENTER,
-                                task.priority.label(),
-                                FontId::proportional(12.),
-                                fg,
-                            );
-                            let date_rect =
-                                Rect::from_min_max(egui::pos2(r.left() + cols.3, r.top()), r.max);
-                            p.with_clip_rect(date_rect).text(
-                                date_rect.left_center(),
-                                Align2::LEFT_CENTER,
-                                display_due(task),
-                                FontId::proportional(12.),
-                                if task.overdue(now) || task.due_today(now) {
-                                    RED
-                                } else {
-                                    MUTED
-                                },
-                            );
+                            if let Some((start, end)) = cols.priority {
+                                let (fg, bg) = priority_color(task.priority);
+                                let tag = Rect::from_min_size(
+                                    egui::pos2(r.left() + start, r.center().y - 12.),
+                                    Vec2::new((end - start - 4.).clamp(1., 38.), 24.),
+                                );
+                                p.rect_filled(tag, 4., bg);
+                                p.text(
+                                    tag.center(),
+                                    Align2::CENTER_CENTER,
+                                    task.priority.label(),
+                                    FontId::proportional(12.),
+                                    fg,
+                                );
+                            }
+                            if let Some((start, end)) = cols.due {
+                                let date_rect = Rect::from_min_max(
+                                    egui::pos2(r.left() + start, r.top()),
+                                    egui::pos2(r.left() + end, r.bottom()),
+                                );
+                                paint_cell(
+                                    p,
+                                    date_rect,
+                                    &display_due(task),
+                                    FontId::proportional(12.),
+                                    if task.overdue(now) || task.due_today(now) {
+                                        RED
+                                    } else {
+                                        MUTED
+                                    },
+                                );
+                            }
                             p.line_segment(
                                 [r.left_bottom(), r.right_bottom()],
                                 Stroke::new(1_f32, LINE),
@@ -320,11 +330,18 @@ impl TodoWorkspace {
                                     selected = Some(task.id)
                                 }
                             }
-                            response.on_hover_text(if task.assignee.is_empty() {
-                                task.title.clone()
-                            } else {
-                                format!("{}\n负责人：{}", task.title, task.assignee)
-                            });
+                            response.on_hover_text(format!(
+                                "{}\n负责人：{}\n状态：{} · 优先级：{}\n{}",
+                                task.title,
+                                if task.assignee.is_empty() {
+                                    "—"
+                                } else {
+                                    &task.assignee
+                                },
+                                task.status.label(),
+                                task.priority.label(),
+                                display_due(task)
+                            ));
                         }
                     });
                 if let Some(id) = toggle {
@@ -339,7 +356,7 @@ impl TodoWorkspace {
                             let response = ui.add(
                                 TextEdit::singleline(&mut self.quick_add)
                                     .hint_text("输入任务名称，按 Enter 添加")
-                                    .desired_width((ui.available_width() - 104.).max(100.)),
+                                    .desired_width((ui.available_width() - 104.).max(40.)),
                             );
                             if response.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -373,74 +390,152 @@ impl TodoWorkspace {
                         });
                     }
                 }
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("显示 {} 项任务", rows.len()))
-                                .size(12.)
-                                .color(MUTED),
-                        );
-                        let update_label = if updates.error {
-                            "更新失败 · 重试".into()
-                        } else if updates.busy {
-                            "更新中…".into()
-                        } else if !updates.can_check() {
-                            "正在重启升级".into()
-                        } else if updates.status == "已是最新版" {
-                            "检查更新".into()
-                        } else {
-                            updates.status.clone()
-                        };
-                        ui.label(
-                            RichText::new(format!("v{}", crate::updater::VERSION))
-                                .size(11.)
-                                .color(MUTED),
-                        );
-                        if ui
-                            .add_enabled(updates.can_check(), quiet_button(&update_label))
-                            .on_hover_text(&updates.status)
-                            .clicked()
-                        {
-                            updates.start(ctx);
-                        }
-                        let _ = updates.restart_button(ui);
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(&self.message)
-                                    .size(12.)
-                                    .color(if self.is_error { RED } else { MUTED }),
-                            );
-                            if !self.font_ok {
-                                ui.label(RichText::new("中文字体未找到").size(12.).color(RED));
-                            }
-                        });
-                    });
-                    ui.separator();
-                });
             });
     }
 }
-pub(super) fn columns(w: f32) -> (f32, f32, f32, f32) {
-    if w < 450. {
-        // Compact table when both the editor and the global AI panel are open.
-        let due = w - (w * 0.23).clamp(67., 95.);
-        let priority = due - (w * 0.13).clamp(39., 56.);
-        let status = priority - (w * 0.18).clamp(53., 80.);
-        let owner = (status - (w * 0.16).clamp(45., 70.)).max(66.);
-        return (
-            owner,
-            status.max(owner + 42.),
-            priority.max(status + 35.),
-            due,
+#[derive(Clone, Copy, Debug)]
+struct TableColumns {
+    width: f32,
+    title_end: f32,
+    owner: Option<(f32, f32)>,
+    status: (f32, f32),
+    priority: Option<(f32, f32)>,
+    due: Option<(f32, f32)>,
+    stacked: bool,
+}
+impl TableColumns {
+    fn headers(self) -> Vec<(f32, &'static str)> {
+        let mut h = vec![(32., "任务名称")];
+        if let Some((x, _)) = self.owner {
+            h.push((x, "负责人"));
+        }
+        if !self.stacked {
+            h.push((self.status.0, "状态"));
+        }
+        if let Some((x, _)) = self.priority {
+            h.push((x, "优先级"));
+        }
+        if let Some((x, _)) = self.due {
+            h.push((x, "截止时间"));
+        }
+        h
+    }
+}
+fn columns(w: f32) -> TableColumns {
+    let width = w.max(20.);
+    if width < 235. {
+        return TableColumns {
+            width,
+            title_end: width,
+            owner: None,
+            status: (32., width),
+            priority: None,
+            due: None,
+            stacked: true,
+        };
+    }
+    let mut end = width;
+    let due = (width >= 372.).then(|| {
+        let old = end;
+        end -= (width * 0.19).clamp(95., 160.);
+        (end, old)
+    });
+    let priority = (width >= 432.).then(|| {
+        let old = end;
+        end -= (width * 0.10).clamp(51., 85.);
+        (end, old)
+    });
+    let status_end = end;
+    end -= (width * 0.14).clamp(78., 110.);
+    let status = (end, status_end);
+    let owner = (width >= 485.).then(|| {
+        let old = end;
+        end -= (width * 0.15).clamp(76., 150.);
+        (end, old)
+    });
+    TableColumns {
+        width,
+        title_end: end,
+        owner,
+        status,
+        priority,
+        due,
+        stacked: false,
+    }
+}
+fn paint_cell(p: &egui::Painter, rect: Rect, text: &str, font: FontId, color: Color32) {
+    if rect.width() < 3. {
+        return;
+    }
+    let mut galley = p.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if galley.size().x > rect.width() {
+        let chars = text.chars().collect::<Vec<_>>();
+        let (mut lo, mut hi) = (0, chars.len());
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let candidate = format!("{}…", chars[..mid].iter().collect::<String>());
+            if p.layout_no_wrap(candidate, font.clone(), color).size().x <= rect.width() {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        galley = p.layout_no_wrap(
+            format!("{}…", chars[..lo].iter().collect::<String>()),
+            font,
+            color,
         );
     }
-    // Right-aligned minimum column widths keep the extra field readable even at the narrowest split.
-    let due = w - (w * 0.20).clamp(100., 160.);
-    let priority = due - (w * 0.09).clamp(58., 96.);
-    let status = priority - (w * 0.13).clamp(82., 120.);
-    let owner = status - (w * 0.18).clamp(80., 180.);
-    (owner, status, priority, due)
+    p.with_clip_rect(rect).galley(
+        egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.),
+        galley,
+        color,
+    );
+}
+impl TodoWorkspace {
+    pub(crate) fn footer_status(&self, now: DateTime<Local>) -> (String, bool) {
+        let count = self
+            .db
+            .tasks
+            .iter()
+            .filter(|t| {
+                self.view.matches(t, now)
+                    && self.status_filter.matches(t.status)
+                    && self.priority_filter.is_none_or(|p| t.priority == p)
+            })
+            .count();
+        let detail = if !self.font_ok {
+            "中文字体未找到"
+        } else if self.message.trim().is_empty() {
+            "本地存储 · 已就绪"
+        } else {
+            &self.message
+        };
+        (
+            format!("显示 {count} 项任务   |   {detail}"),
+            self.is_error || !self.font_ok,
+        )
+    }
+}
+#[cfg(test)]
+mod adaptive_table_tests {
+    use super::*;
+    #[test]
+    fn optional_columns_never_overlap_or_overflow() {
+        for w in [
+            80., 150., 234., 240., 300., 372., 432., 485., 550., 800., 1400.,
+        ] {
+            let c = columns(w);
+            let starts = c.headers().iter().map(|h| h.0).collect::<Vec<_>>();
+            assert!(starts.windows(2).all(|v| v[1] > v[0]), "{w:?}: {c:?}");
+            if !c.stacked {
+                assert!(c.title_end >= 110., "{w:?}: {c:?}");
+                assert!(c.status.1 <= w);
+            }
+            assert!(c.owner.is_none() || w >= 485.);
+            assert!(c.due.is_none() || w >= 372.);
+        }
+    }
 }
 // Compact status choices appear only when the Filters menu is opened.
 pub(in crate::todo) fn status_controls(ui: &mut egui::Ui, filter: &mut StatusFilter) -> Vec<Rect> {

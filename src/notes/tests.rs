@@ -286,7 +286,7 @@ fn ui_click_new_type_title_and_switch_tab() {
     };
     frame(&mut ws, vec![]);
     let out = frame(&mut ws, vec![]);
-    let new = locate(&out, "＋ 新建笔记");
+    let new = locate(&out, "＋");
     click(&mut ws, new);
     let id = ws.db.active.expect("new note opened by click");
     let out = frame(&mut ws, vec![]);
@@ -323,6 +323,7 @@ fn ui_click_new_type_title_and_switch_tab() {
         .filter_map(|s| find(&s.shape, &renamed))
         .find(|p| p.y < 90.)
         .expect("horizontal open tab");
+    let new = locate(&out, "＋");
     assert!(
         open.x > all.x && open.x < new.x,
         "tab must be between all-notes and new: {all:?} {open:?} {new:?}"
@@ -484,7 +485,7 @@ fn all_open_tabs_wrap_and_keep_new_note_accessible() {
     };
     draw(&mut ws);
     let out = draw(&mut ws);
-    let new = label_pos(&out, "＋ 新建笔记");
+    let new = label_pos(&out, "＋");
     let all = label_pos(&out, "全部笔记");
     let mut positions = vec![];
     for i in 0..12 {
@@ -499,7 +500,7 @@ fn all_open_tabs_wrap_and_keep_new_note_accessible() {
             "tab is clipped: {title} {pos:?} {clip:?}"
         );
         assert!(
-            pos.x > 0. && pos.x < new.x && pos.y < size.y,
+            pos.x > 0. && pos.x < size.x && pos.y < size.y && new.x >= 0. && new.x < size.x,
             "in-bounds tab: {title} {pos:?}"
         );
         positions.push(pos);
@@ -886,4 +887,279 @@ fn invalid_rename_ui_enter_escape_and_switch_tabs() {
         .iter()
         .any(|s| find_label(&s.shape, model::NOTE_TITLE_ERROR).is_some()));
     assert_eq!(NoteDb::load(&path).unwrap().notes[0].title, original);
+}
+
+#[test]
+fn note_editor_wrap_and_horizontal_scroll_keeps_selection_and_gutter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = NoteWorkspace::load(dir.path().join("notes.json"));
+    ws.new_note();
+    let first_line = "curl --header value ".repeat(12);
+    let selected = "第二行🙂\n第三行";
+    ws.db.notes[0].body = format!("{first_line}\n{selected}\n");
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let size = Vec2::new(460., 800.);
+    let frame = |ws: &mut NoteWorkspace, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| ws.show(ctx),
+        )
+    };
+    let none = egui::Modifiers::NONE;
+    let click = |ws: &mut NoteWorkspace, pos: egui::Pos2| {
+        for pressed in [true, false] {
+            frame(
+                ws,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: none,
+                    },
+                ],
+                none,
+            );
+        }
+    };
+    frame(&mut ws, vec![], none);
+    let out = frame(&mut ws, vec![], none);
+    fn text_shape(shape: &egui::Shape, needle: &str) -> Option<(egui::Pos2, usize)> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with(needle) => {
+                Some((t.pos, t.galley.rows.len()))
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(|s| text_shape(s, needle)),
+            _ => None,
+        }
+    }
+    let locate_body = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .find_map(|s| text_shape(&s.shape, "curl --header value"))
+            .expect("body galley")
+    };
+    assert!(locate_body(&out).1 > 4, "auto-wrap should add visual rows");
+    let editor_id = ctx.memory(|m| m.focused()).expect("focused body");
+    let mut state = TextEdit::load_state(&ctx, editor_id).unwrap();
+    let start = first_line.chars().count() + 1;
+    let end = start + selected.chars().count();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start),
+            egui::text::CCursor::new(end),
+        )));
+    state.store(&ctx, editor_id);
+    let out = frame(&mut ws, vec![], none);
+    let footer = label_pos(&out, "第 2–3 行已选中");
+    assert!(footer.y < size.y);
+    assert!(label_pos(&out, "4 行").y < size.y);
+    let gutter = label_pos(&out, "01");
+    let toggle = label_pos(&out, "自动换行");
+    click(&mut ws, toggle);
+    let out = frame(&mut ws, vec![], none);
+    assert!(!ws.wrap_text);
+    assert_eq!(
+        locate_body(&out).1,
+        4,
+        "no-wrap preserves only logical rows"
+    );
+    assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
+    assert!(label_pos(&out, "第 2–3 行已选中").y < size.y);
+    let (body, _) = locate_body(&out);
+    let scroll_pos = egui::pos2(230., body.y + 16.);
+    frame(
+        &mut ws,
+        vec![
+            egui::Event::PointerMoved(scroll_pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(-220., 0.),
+                modifiers: none,
+            },
+        ],
+        none,
+    );
+    let out = frame(&mut ws, vec![], none);
+    let (scrolled, _) = locate_body(&out);
+    // egui may ease the scroll over a few frames; repeat before asserting.
+    let mut x = scrolled.x;
+    for _ in 0..12 {
+        let out = frame(&mut ws, vec![], none);
+        x = x.min(locate_body(&out).0.x);
+        assert!(
+            (label_pos(&out, "01").x - gutter.x).abs() < 1.,
+            "gutter must remain fixed"
+        );
+    }
+    assert!(x < body.x - 25., "long line must horizontally pan");
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    frame(
+        &mut ws,
+        vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: Some(egui::Key::Q),
+            pressed: true,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+        ctrl,
+    );
+    let excerpt = ws.take_ai_excerpt().expect("Ctrl+Q after wrap toggle");
+    assert_eq!((excerpt.start_line, excerpt.end_line), (2, 3));
+    assert_eq!(excerpt.text, selected);
+}
+
+#[test]
+fn compact_note_chrome_keeps_toolbar_footer_and_new_tab_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = NoteWorkspace::load(dir.path().join("notes.json"));
+    ws.new_note();
+    ws.db.notes[0].body = "第一行\n第二行".into();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    for width in [330., 560., 1440.] {
+        let size = Vec2::new(width, 680.);
+        let draw = |ws: &mut NoteWorkspace| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| ws.show(ctx),
+            )
+        };
+        draw(&mut ws);
+        let out = draw(&mut ws);
+        for needle in [
+            "全部笔记",
+            "＋",
+            "自动换行",
+            "纯文本",
+            "已自动保存",
+            "UTF-8",
+            "2 行",
+            "Ctrl+Q 添加到 AI",
+        ] {
+            let (clip, p) = out
+                .shapes
+                .iter()
+                .find_map(|s| find_label(&s.shape, needle).map(|p| (s.clip_rect, p)))
+                .unwrap_or_else(|| panic!("missing control {needle} at width {width}"));
+            assert!(
+                clip.contains(p) && Rect::from_min_size(egui::Pos2::ZERO, size).contains(p),
+                "clipped control {needle}: {p:?} / {clip:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn optional_note_snapshot() {
+    let Some(dir) = std::env::var_os("TODO_UI_SNAPSHOT").map(PathBuf::from) else {
+        return;
+    };
+    fs::create_dir_all(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut ws = NoteWorkspace::load(temp.path().join("notes.json"));
+    let body = concat!(
+        "短信发送接口联调记录\n\n调用示例：\n",
+        "curl -X POST 'https://api.example.com/v1/messages' \\\n",
+        "-H \"Content-Type: application/json\" \\\n",
+        "-H \"Authorization: Bearer YOUR_TOKEN\" \\\n",
+        "-d '{\"guid\":\"demo\",\"content\":\"test\"}'\n\n",
+        "响应体：\n{\n\"resultCode\": 60000,\n\"message\": \"success\"\n}\n\n",
+        "待确认：\n1. 验签失败时返回 HTTP 401\n2. 请求参数无效时返回 HTTP 400\n",
+        "3. CDC 查询异常时返回 HTTP 503\n4. 手机号缺失时汇总返回缺号结果\n\n备注：测试环境使用模拟数据。"
+    );
+    let selected = ws
+        .db
+        .add("20261226", Some("curl 接口示例".into()), body.into())
+        .unwrap();
+    ws.db
+        .add("20261226", Some("联调清单".into()), "联调记录".into())
+        .unwrap();
+    ws.db
+        .add("20261226", Some("20261226-1".into()), String::new())
+        .unwrap();
+    ws.db.active = Some(selected);
+    ws.focus_body = true;
+    let mut app = crate::app::test_app(
+        crate::app::Module::Note,
+        temp.path().to_owned(),
+        crate::todo::Database::default(),
+    );
+    app.notes = ws;
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let size = Vec2::new(1440., 860.);
+    let mut updates = Vec::new();
+    let mut meshes = Vec::new();
+    let start = body.lines().take(3).map(|s| s.chars().count() + 1).sum();
+    let end = body.lines().take(7).map(|s| s.chars().count() + 1).sum();
+    for i in 0..4 {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        let output = ctx.run(raw, |ctx| {
+            app.status_bar(ctx, Local::now());
+            app.navigation(ctx);
+            app.right.show(ctx, &mut app.chat);
+            app.notes.show(ctx);
+        });
+        if i == 0 {
+            let edit = egui::Id::new(("note-body", selected));
+            if let Some(mut state) = TextEdit::load_state(&ctx, edit) {
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(start),
+                        egui::text::CCursor::new(end),
+                    )));
+                state.store(&ctx, edit);
+            }
+        }
+        for (n, (id, delta)) in output.textures_delta.set.into_iter().enumerate() {
+            let size = delta.image.size();
+            let pixels: Vec<u8> = match delta.image {
+                egui::ImageData::Color(im) => im.pixels.iter().flat_map(|p| p.to_array()).collect(),
+                egui::ImageData::Font(im) => {
+                    im.srgba_pixels(None).flat_map(|p| p.to_array()).collect()
+                }
+            };
+            let file = format!("note-texture-{i}-{n}.rgba");
+            fs::write(dir.join(&file), pixels).unwrap();
+            updates.push(serde_json::json!({"id":format!("{id:?}"), "pos":delta.pos, "size":size, "file":file}));
+        }
+        meshes=ctx.tessellate(output.shapes,output.pixels_per_point).into_iter().filter_map(|p|{
+            if let egui::epaint::Primitive::Mesh(m)=p.primitive {
+                let vertices:Vec<_>=m.vertices.iter().map(|v|serde_json::json!([v.pos.x,v.pos.y,v.uv.x,v.uv.y,v.color.to_array()])).collect();
+                Some(serde_json::json!({"clip":[p.clip_rect.min.x,p.clip_rect.min.y,p.clip_rect.max.x,p.clip_rect.max.y],"id":format!("{:?}",m.texture_id),"vertices":vertices,"indices":m.indices}))
+            } else {None}
+        }).collect();
+    }
+    fs::write(
+        dir.join("scene-note.json"),
+        serde_json::to_vec(
+            &serde_json::json!({"updates":updates,"meshes":meshes,"width":1440,"height":860}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
 }

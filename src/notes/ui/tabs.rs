@@ -3,10 +3,9 @@ use super::super::{
     model::{valid_note_title, NOTE_TITLE_ERROR},
     NoteWorkspace,
 };
-use crate::theme::{action_button, heading, BG, BLUE, HOVER, MUTED, RED, SELECT_ROW, TEXT};
+use crate::theme::{heading, quiet_button, BG, BLUE, HOVER, LINE, MUTED, RED, TEXT};
 use eframe::egui::{
-    self, Align, Align2, Context, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit,
-    Vec2,
+    self, Align2, Context, FontId, Frame, Rect, RichText, Sense, Stroke, TextEdit, Vec2,
 };
 
 impl NoteWorkspace {
@@ -17,136 +16,173 @@ impl NoteWorkspace {
         let mut rename = None;
         let mut rename_done = false;
         let mut rename_cancelled = false;
+        // Compute the wrapped bar height at the current actual workspace
+        // width. A ScrollArea otherwise inherits yesterday's small panel
+        // rectangle and may clip additional rows after opening more tabs.
+        let content_width = (ctx.available_rect().width() - 20.).max(1.);
+        let line_width = |name: &str| {
+            (ctx.fonts(|f| {
+                f.layout_no_wrap(name.to_owned(), FontId::proportional(13.), TEXT)
+                    .size()
+                    .x
+            }) + 54.)
+                .clamp(136., 184.)
+                .min(content_width)
+        };
+        let widths: Vec<_> = std::iter::once(110_f32.min(content_width))
+            .chain(self.db.tabs.iter().filter_map(|id| {
+                self.db
+                    .notes
+                    .iter()
+                    .find(|n| n.id == *id)
+                    .map(|n| line_width(n.name()))
+            }))
+            .chain(std::iter::once(40_f32.min(content_width)))
+            .collect();
+        let pack = |available: f32| {
+            let mut rows = 1usize;
+            let mut used = 0.;
+            for &w in &widths {
+                let w = w.min(available);
+                if used > 0. && used + 4. + w > available {
+                    rows += 1;
+                    used = 0.;
+                }
+                used += if used == 0. { w } else { 4. + w };
+            }
+            rows
+        };
+        let cap = (ctx.available_rect().height() * 0.40).max(80.);
+        let validation_height = if self.rename_tab.is_some() && !valid_note_title(&self.rename_text)
+        {
+            if content_width > 320. {
+                24.
+            } else {
+                44.
+            }
+        } else {
+            0.
+        };
+        let mut rows = pack(content_width);
+        if rows as f32 * 33. + 14. + validation_height > cap {
+            rows = pack((content_width - 14.).max(1.));
+        }
+        let bar_height = (rows as f32 * 33. + 14. + validation_height).min(cap);
         egui::TopBottomPanel::top("note-tabs")
+            .exact_height(bar_height)
             .frame(
                 Frame::new()
                     .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(10, 5)),
             )
             .show(ctx, |ui| {
-                // Wrap the complete tab set into as many rows as needed. Reserve
-                // a fixed action column on the right (new note remains accessible).
-                // On a very narrow workspace the action joins the wrapping items.
-                let content_width = ui.available_width();
-                let action_column = content_width >= 270.;
-                let tabs_width = if action_column {
-                    content_width - 116.
-                } else {
-                    content_width
-                };
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(tabs_width, 32.),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(tabs_width);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(4., 4.);
-                                if tab(
-                                    ui,
-                                    "全部笔记",
-                                    self.db.active.is_none(),
-                                    106_f32.min(tabs_width),
-                                    false,
-                                )
-                                .0
-                                .clicked()
-                                {
-                                    select = Some(None);
-                                }
-                                let tab_width = 168_f32.min(tabs_width);
-                                for id in self.db.tabs.iter().copied() {
-                                    if let Some(n) = self.db.notes.iter().find(|n| n.id == id) {
-                                        let active = self.db.active == Some(id);
-                                        // Each ID scope is a child Ui. Wrap it explicitly before
-                                        // constructing the scope, so it starts at the full row's
-                                        // left origin instead of overflowing its remaining width.
-                                        if ui.available_size_before_wrap().x + 0.5 < tab_width {
-                                            ui.end_row();
-                                        }
-                                        ui.push_id(id, |ui| {
-                                            if self.rename_tab == Some(id) {
-                                                // Capture the keys before TextEdit handles them.
-                                                let enter =
-                                                    ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                                let escape =
-                                                    ui.input(|i| i.key_pressed(egui::Key::Escape));
-                                                let response = ui.add_sized(
-                                                    [tab_width, 32.],
-                                                    TextEdit::singleline(&mut self.rename_text)
-                                                        .id_salt(("rename", id))
-                                                        .hint_text("笔记名称"),
-                                                );
-                                                if self.rename_focus {
-                                                    response.request_focus();
-                                                    self.rename_focus = false;
-                                                    if let Some(mut state) =
-                                                        TextEdit::load_state(ui.ctx(), response.id)
-                                                    {
-                                                        let end = egui::text::CCursor::new(
-                                                            self.rename_text.chars().count(),
-                                                        );
-                                                        state.cursor.set_char_range(Some(
-                                                            egui::text::CCursorRange::two(end, end),
-                                                        ));
-                                                        state.store(ui.ctx(), response.id);
-                                                    }
-                                                }
-                                                // Keep the original persisted title unchanged until
-                                                // the rename succeeds. Invalid text is local to this
-                                                // editor; Escape or clicking elsewhere abandons it.
-                                                if escape {
-                                                    rename_cancelled = true;
-                                                } else if enter
-                                                    && !valid_note_title(&self.rename_text)
+                // Keep all open tabs in natural reading order, wrapping
+                // complete tab controls so neither names nor close buttons
+                // are obscured. The plus follows the tabs like editor tabs.
+                let tabs_width = ui.available_width().max(1.);
+                let max_tabs_height = (bar_height - 10. - validation_height).max(30.);
+                egui::ScrollArea::vertical()
+                    .id_salt("note-tab-overflow")
+                    .max_height(max_tabs_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4., 3.);
+                            let available = tabs_width.min(ui.available_width()).max(1.);
+                            if tab(
+                                ui,
+                                "全部笔记",
+                                self.db.active.is_none(),
+                                110_f32.min(available),
+                                false,
+                            )
+                            .0
+                            .clicked()
+                            {
+                                select = Some(None);
+                            }
+                            for id in self.db.tabs.iter().copied() {
+                                if let Some(n) = self.db.notes.iter().find(|n| n.id == id) {
+                                    let active = self.db.active == Some(id);
+                                    let text_width = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            n.name().to_owned(),
+                                            FontId::proportional(13.),
+                                            TEXT,
+                                        )
+                                        .size()
+                                        .x;
+                                    let tab_width =
+                                        (text_width + 54.).clamp(136., 184.).min(available);
+                                    if ui.available_size_before_wrap().x + 0.5 < tab_width {
+                                        ui.end_row();
+                                    }
+                                    ui.push_id(id, |ui| {
+                                        if self.rename_tab == Some(id) {
+                                            let enter =
+                                                ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            let escape =
+                                                ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                            let response = ui.add_sized(
+                                                [tab_width, 30.],
+                                                TextEdit::singleline(&mut self.rename_text)
+                                                    .id_salt(("rename", id))
+                                                    .hint_text("笔记名称"),
+                                            );
+                                            if self.rename_focus {
+                                                response.request_focus();
+                                                self.rename_focus = false;
+                                                if let Some(mut state) =
+                                                    TextEdit::load_state(ui.ctx(), response.id)
                                                 {
-                                                    response.request_focus();
-                                                } else if response.lost_focus() || enter {
-                                                    rename_done = true;
-                                                }
-                                            } else {
-                                                let (response, x) =
-                                                    tab(ui, n.name(), active, tab_width, true);
-                                                if response.double_clicked() {
-                                                    rename = Some(id);
-                                                } else if response.clicked() {
-                                                    select = Some(Some(id));
-                                                }
-                                                response.context_menu(|ui| {
-                                                    if ui.button("重命名").clicked() {
-                                                        rename = Some(id);
-                                                        ui.close_menu();
-                                                    }
-                                                });
-                                                if x.is_some_and(|r| r.clicked()) {
-                                                    close = Some(id);
+                                                    let end = egui::text::CCursor::new(
+                                                        self.rename_text.chars().count(),
+                                                    );
+                                                    state.cursor.set_char_range(Some(
+                                                        egui::text::CCursorRange::two(end, end),
+                                                    ));
+                                                    state.store(ui.ctx(), response.id);
                                                 }
                                             }
-                                        });
-                                    }
+                                            if escape {
+                                                rename_cancelled = true;
+                                            } else if enter && !valid_note_title(&self.rename_text)
+                                            {
+                                                response.request_focus();
+                                            } else if response.lost_focus() || enter {
+                                                rename_done = true;
+                                            }
+                                        } else {
+                                            let (response, x) =
+                                                tab(ui, n.name(), active, tab_width, true);
+                                            if response.double_clicked() {
+                                                rename = Some(id);
+                                            } else if response.clicked() {
+                                                select = Some(Some(id));
+                                            }
+                                            response.context_menu(|ui| {
+                                                if ui.button("重命名").clicked() {
+                                                    rename = Some(id);
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                            if x.is_some_and(|r| r.clicked()) {
+                                                close = Some(id);
+                                            }
+                                        }
+                                    });
                                 }
-                                if !action_column {
-                                    create = ui
-                                        .add_enabled(
-                                            !self.load_failed,
-                                            action_button("＋ 新建笔记")
-                                                .min_size(Vec2::new(108_f32.min(tabs_width), 32.)),
-                                        )
-                                        .clicked();
-                                }
-                            });
-                        },
-                    );
-                    if action_column {
-                        create = ui
-                            .add_enabled(
-                                !self.load_failed,
-                                action_button("＋ 新建笔记").min_size(Vec2::new(108., 32.)),
-                            )
-                            .clicked();
-                    }
-                });
+                            }
+                            create = ui
+                                .add_enabled(
+                                    !self.load_failed,
+                                    quiet_button("＋").min_size(Vec2::new(30., 30.)),
+                                )
+                                .on_hover_text("新建笔记")
+                                .clicked();
+                        });
+                    });
                 if self.rename_tab.is_some()
                     && !valid_note_title(&self.rename_text)
                     && !rename_cancelled
@@ -181,8 +217,12 @@ fn tab(
     width: f32,
     closable: bool,
 ) -> (egui::Response, Option<egui::Response>) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 32.), Sense::hover());
-    let close_width = if closable { 29. } else { 0. };
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 30.), Sense::hover());
+    let close_width = if closable {
+        24_f32.min(width * 0.28)
+    } else {
+        0.
+    };
     let title_rect = Rect::from_min_max(r.min, r.max - Vec2::new(close_width, 0.));
     let response = ui.interact(title_rect, ui.id().with(("tab", title)), Sense::click());
     let close = closable.then(|| {
@@ -194,7 +234,10 @@ fn tab(
     });
     let p = ui.painter();
     if active || response.hovered() || close.as_ref().is_some_and(|r| r.hovered()) {
-        p.rect_filled(r, 5., if active { SELECT_ROW } else { HOVER });
+        p.rect_filled(r, 5., if active { egui::Color32::WHITE } else { HOVER });
+        if active {
+            p.rect_stroke(r, 5., Stroke::new(1_f32, LINE), egui::StrokeKind::Inside);
+        }
     }
     if active {
         p.line_segment(
@@ -205,18 +248,38 @@ fn tab(
             Stroke::new(2_f32, BLUE),
         );
     }
-    let clip = title_rect.shrink2(Vec2::new(9., 0.));
-    p.with_clip_rect(clip).text(
-        clip.left_center(),
-        Align2::LEFT_CENTER,
-        title,
-        if active {
-            heading(13.)
-        } else {
-            FontId::proportional(13.)
-        },
-        if active { BLUE } else { TEXT },
+    let icon = title_rect.left_center() + Vec2::new(12., 0.);
+    let icon_color = if active { BLUE } else { MUTED };
+    let icon_painter = p.with_clip_rect(title_rect);
+    icon_painter.rect_stroke(
+        Rect::from_center_size(icon, Vec2::new(10., 13.)),
+        1.,
+        Stroke::new(1_f32, icon_color),
+        egui::StrokeKind::Inside,
     );
+    for y in [-2., 1., 4.] {
+        icon_painter.line_segment(
+            [icon + Vec2::new(-2., y), icon + Vec2::new(2., y)],
+            Stroke::new(0.8_f32, icon_color),
+        );
+    }
+    let clip = Rect::from_min_max(
+        title_rect.min + Vec2::new(23., 0.),
+        title_rect.max - Vec2::new(3., 0.),
+    );
+    if clip.is_positive() {
+        p.with_clip_rect(clip).text(
+            clip.left_center(),
+            Align2::LEFT_CENTER,
+            title,
+            if active {
+                heading(13.)
+            } else {
+                FontId::proportional(13.)
+            },
+            if active { BLUE } else { MUTED },
+        );
+    }
     if let Some(c) = &close {
         let center = c.rect.center();
         let stroke = Stroke::new(1.2_f32, if c.hovered() { TEXT } else { MUTED });

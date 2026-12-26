@@ -4,8 +4,7 @@ use super::calendar::calendar_picker;
 use super::row_text;
 use crate::theme::*;
 use eframe::egui::{
-    self, Align, Align2, Color32, Context, FontId, Frame, Layout, Rect, RichText, Stroke, TextEdit,
-    Vec2,
+    self, Align, Align2, Color32, Context, Frame, Layout, Rect, RichText, Stroke, TextEdit, Vec2,
 };
 impl TodoWorkspace {
     pub(crate) fn detail(&mut self, ctx: &Context) -> Option<Rect> {
@@ -26,11 +25,11 @@ impl TodoWorkspace {
             .frame(
                 Frame::new()
                     .fill(Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(20, 14)),
+                    .inner_margin(egui::Margin::symmetric(22, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    row_text(ui, "任务详情", 110., 28., FontId::proportional(13.), MUTED);
+                    row_text(ui, "任务详情", 78., 34., heading(14.), TEXT);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(quiet_button("×").min_size(Vec2::new(26., 25.)))
@@ -38,12 +37,29 @@ impl TodoWorkspace {
                         {
                             close = true
                         }
+                        if ui.available_width() > 92. {
+                            let d = self.draft.as_ref().expect("draft");
+                            let (label, c) = if d.save_failed() {
+                                ("未保存", RED)
+                            } else if d.dirty() {
+                                ("自动保存中…", MUTED)
+                            } else if d.task.id == 0 {
+                                ("填写名称后自动保存", MUTED)
+                            } else {
+                                ("已自动保存", MUTED)
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(label).size(12.).color(c))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&self.message);
+                        }
                     });
                 });
                 ui.separator();
                 ui.add_space(8.);
                 let d = self.draft.as_mut().unwrap();
-                let body_height = (ui.available_height() - 62.).max(80.);
+                let body_height = (ui.available_height() - 54.).max(60.);
                 egui::ScrollArea::vertical()
                     .id_salt("detail-body")
                     .auto_shrink([false, false])
@@ -53,7 +69,7 @@ impl TodoWorkspace {
                         ui.add(
                             TextEdit::singleline(&mut d.task.title)
                                 .desired_width(f32::INFINITY)
-                                .font(heading(23.))
+                                .font(heading(25.))
                                 .margin(egui::Margin::ZERO)
                                 .frame(false)
                                 .hint_text("未命名任务"),
@@ -70,23 +86,30 @@ impl TodoWorkspace {
                         ui.add_space(12.);
                         label(ui, "状态");
                         ui.add_space(3.);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.;
-                            let available = (ui.available_width() - 18.).max(150.);
-                            for (s, ratio) in Status::ALL.into_iter().zip([0.21, 0.29, 0.21, 0.29])
-                            {
-                                let active = d.task.status == s;
-                                if chip(ui, s.label(), available * ratio, active, 32.).clicked() {
-                                    d.task.status = s
+                        let width = ui.available_width();
+                        let per_row = if width >= 254. { 4 } else { 2 };
+                        for row in Status::ALL.chunks(per_row) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.;
+                                let each = ((ui.available_width() - 7. * (row.len() - 1) as f32)
+                                    / row.len() as f32)
+                                    .max(20.);
+                                for &s in row {
+                                    if chip(ui, s.label(), each, d.task.status == s, 34.).clicked()
+                                    {
+                                        d.task.status = s;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                         ui.add_space(12.);
                         label(ui, "优先级");
                         ui.add_space(3.);
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.;
+                            let each = ((ui.available_width() - 14.) / 3.).max(20.);
                             for p in Priority::ALL {
-                                if chip(ui, p.label(), 64., d.task.priority == p, 32.).clicked() {
+                                if chip(ui, p.label(), each, d.task.priority == p, 34.).clicked() {
                                     d.task.priority = p
                                 }
                             }
@@ -99,7 +122,7 @@ impl TodoWorkspace {
                         ui.separator();
                         ui.add_space(4.);
                         ui.horizontal(|ui| {
-                            row_text(ui, "描述", 70., 28., heading(15.), TEXT);
+                            row_text(ui, "描述", 45., 28., heading(15.), TEXT);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if chip(ui, "预览", 50., self.preview, 26.).clicked() {
                                     self.preview = true;
@@ -133,40 +156,47 @@ impl TodoWorkspace {
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if d.task.id != 0 {
-                        delete = ui
-                            .add_enabled(
-                                !self.load_failed,
-                                quiet_button("删除任务").min_size(Vec2::new(70., 34.)),
-                            )
+                    if d.save_failed() {
+                        retry = ui
+                            .add(quiet_button("重试"))
+                            .on_hover_text("重试自动保存")
                             .clicked();
+                        discard = ui
+                            .add(quiet_button("放弃"))
+                            .on_hover_text("仅放弃未保存修改")
+                            .clicked();
+                    } else if d.task.id != 0 && ui.available_width() > 180. {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "最后编辑 {}",
+                                    d.task
+                                        .updated_at
+                                        .with_timezone(&chrono::Local)
+                                        .format("%H:%M")
+                                ))
+                                .size(11.5)
+                                .color(MUTED),
+                            )
+                            .truncate(),
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if d.task.id != 0 {
+                            delete = ui
+                                .add_enabled(
+                                    !self.load_failed,
+                                    egui::Button::new(
+                                        RichText::new("删除任务").size(12.5).color(RED),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::new(72., 32.)),
+                                )
+                                .clicked();
+                        }
                         if d.save_failed() {
-                            retry = ui
-                                .add(quiet_button("重试").min_size(Vec2::new(44., 34.)))
-                                .on_hover_text("重试自动保存")
-                                .clicked();
-                            discard = ui
-                                .add(quiet_button("放弃").min_size(Vec2::new(44., 34.)))
-                                .on_hover_text("仅放弃尚未写入的修改，已保存内容保留")
-                                .clicked();
-                            ui.add(egui::Label::new(
-                                RichText::new("未保存").size(12.).color(RED),
-                            ))
-                            .on_hover_text(&self.message);
-                        } else {
-                            let text = if d.task.id == 0 && d.task.title.trim().is_empty() {
-                                "填写名称后自动保存"
-                            } else if d.dirty() {
-                                "自动保存中…"
-                            } else {
-                                "已自动保存"
-                            };
-                            ui.add_sized(
-                                [142., 34.],
-                                egui::Label::new(RichText::new(text).size(12.).color(MUTED)),
-                            );
+                            ui.label(RichText::new("未保存").size(12.).color(RED))
+                                .on_hover_text(&self.message);
                         }
                     });
                 });

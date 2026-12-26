@@ -133,3 +133,46 @@ fn general_settings_roundtrip_and_default() {
     settings.save(&p).unwrap();
     assert_eq!(GeneralSettings::load(&p).unwrap(), settings);
 }
+
+#[test]
+fn expand_control_restores_previous_dock_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut chat = ChatPanel::load(tmp.path().to_path_buf());
+    let mut workspace = RightWorkspace::load(tmp.path());
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let frame = |w: &mut RightWorkspace, c: &mut ChatPanel, events: Vec<egui::Event>| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 720.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                w.show(ctx, c);
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+        egui::containers::panel::PanelState::load(&ctx, egui::Id::new("right-workspace"))
+            .unwrap()
+            .rect
+            .width()
+    };
+    frame(&mut workspace, &mut chat, vec![]);
+    let normal = frame(&mut workspace, &mut chat, vec![]);
+    assert!(normal < 600.);
+    workspace.resize_request = Some(true);
+    let expanded = frame(&mut workspace, &mut chat, vec![]);
+    assert!(expanded > 1160., "expanded width {expanded}");
+    assert!(workspace.is_expanded());
+    workspace.restore_width();
+    let restored = frame(&mut workspace, &mut chat, vec![]);
+    assert!(
+        (restored - normal).abs() < 3.,
+        "restored {restored} vs {normal}"
+    );
+    assert!(!workspace.is_expanded());
+}

@@ -4,7 +4,9 @@ use super::super::{
     ProjectPanel, PropAction, PropertyDraft,
 };
 use crate::storage::AUTO_SAVE_DELAY;
-use crate::theme::{action_button, heading, quiet_button, BG, BLUE, HOVER, LINE, MUTED, RED, TEXT};
+use crate::theme::{
+    action_button, heading, quiet_button, BG, BLUE, HOVER, LINE, MUTED, RED, SELECT_ROW, TEXT,
+};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Rect, RichText, Sense, Stroke, TextEdit,
     Vec2,
@@ -35,10 +37,89 @@ impl ProjectPanel {
             return;
         }
         let title = self.db.path(target);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(title).font(heading(16.)).color(TEXT));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.status(ui));
+        let current = self.db.title(target);
+        let wide = ui.available_width() >= 380.;
+        let width = ui.available_width().max(1.);
+        let status_w = if wide { 120. } else { 0. };
+        let (header, _) = ui.allocate_exact_size(Vec2::new(width, 35.), Sense::hover());
+        let crumb_rect = Rect::from_min_max(
+            header.min,
+            egui::pos2(
+                (header.right() - status_w).max(header.left()),
+                header.bottom(),
+            ),
+        );
+        let parent = self.db.node(target).and_then(|n| n.parent).map(|id| {
+            self.db.path(Target {
+                area: target.area,
+                id,
+            })
         });
+        let current_font = heading(17.);
+        let current_galley =
+            ui.painter()
+                .layout_no_wrap(current.to_owned(), current_font.clone(), TEXT);
+        let current_w = (current_galley.rect.width() + 4.).min(crumb_rect.width());
+        let parent_w = parent.as_ref().map_or(0., |parent| {
+            let full = ui
+                .painter()
+                .layout_no_wrap(format!("{parent}  ›"), FontId::proportional(13.), MUTED)
+                .rect
+                .width()
+                + 4.;
+            full.min((crumb_rect.width() - current_w).max(0.))
+                .min(crumb_rect.width() * 0.55)
+        });
+        if let Some(parent) = parent.filter(|_| parent_w > 35.) {
+            let parent_rect =
+                Rect::from_min_size(crumb_rect.min, Vec2::new(parent_w, crumb_rect.height()));
+            clipped_text(
+                ui,
+                parent_rect,
+                &format!("{parent}  ›"),
+                MUTED,
+                FontId::proportional(13.),
+            );
+        }
+        let current_left = if parent_w > 35. {
+            crumb_rect.left() + parent_w + 4.
+        } else {
+            crumb_rect.left()
+        };
+        clipped_text(
+            ui,
+            Rect::from_min_max(
+                egui::pos2(current_left.min(crumb_rect.right()), crumb_rect.top()),
+                crumb_rect.max,
+            ),
+            current,
+            TEXT,
+            current_font,
+        );
+        ui.interact(
+            crumb_rect,
+            ui.id().with("project-breadcrumb"),
+            Sense::hover(),
+        )
+        .on_hover_text(title);
+        if wide && self.error.is_none() {
+            clipped_text(
+                ui,
+                Rect::from_min_max(
+                    egui::pos2(header.right() - status_w, header.top()),
+                    header.max,
+                ),
+                if self.dirty || self.draft.as_ref().is_some_and(PropertyDraft::dirty) {
+                    "自动保存中…"
+                } else {
+                    "✓ 已自动保存"
+                },
+                MUTED,
+                FontId::proportional(12.),
+            );
+        } else {
+            self.status(ui);
+        }
         ui.separator();
         ui.add_space(5.);
         let mut add = false;
@@ -56,7 +137,7 @@ impl ProjectPanel {
         let mut reference_changes = Vec::new();
         ui.horizontal_wrapped(|ui| {
             add = ui
-                .add_enabled(!self.load_failed, action_button("＋ 新建键值"))
+                .add_enabled(!self.load_failed, action_button("＋ 新建键值").min_size(Vec2::new(104.,32.)))
                 .clicked();
             if !ProjectDb::is_global(target) {
                 ui.checkbox(&mut self.show_inherited, "显示继承属性");
@@ -103,26 +184,45 @@ impl ProjectPanel {
         ui.add_space(7.);
         let props = self.db.effective(target, self.show_inherited);
         let editor_open = self.draft.as_ref().is_some_and(|d| d.target == target);
+        let _ = max_height;
         let table_height =
-            (max_height - 95. - if editor_open { 185. } else { 0. }).clamp(70., 900.);
-        if let Some(a) =
-            property_table(ui, &self.db, target, &props, table_height, self.load_failed)
-        {
+            (ui.available_height() - 48. - if editor_open { 190. } else { 0. }).max(35.);
+        let visible_count = props.len();
+        if let Some(a) = property_table(
+            ui,
+            &self.db,
+            target,
+            &props,
+            table_height,
+            self.load_failed,
+            &mut self.property_columns,
+            &mut self.selected_property,
+        ) {
             self.prop_action(target, a);
         }
         if self.draft.as_ref().is_some_and(|d| d.target == target) {
             self.draw_draft(ui, target);
         }
         ui.add_space(7.);
-        ui.label(
-            RichText::new(if ProjectDb::is_global(target) {
-                "公共配置 · 项目手动选择引用，不自动继承"
+        ui.horizontal_wrapped(|ui| {
+            let summary = if ProjectDb::is_global(target) {
+                format!("{visible_count} 个公共键值 · 手动引用")
+            } else if self.show_inherited {
+                format!("{visible_count} 个键值 · 含继承属性")
             } else {
-                "当前节点 > 最近上级 > 已引用的公共配置"
-            })
-            .size(12.)
-            .color(MUTED),
-        );
+                format!("{visible_count} 个当前节点键值 · 继承属性已隐藏")
+            };
+            ui.label(RichText::new(summary).size(12.).color(MUTED));
+            if ui.available_width() >= 190. {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("拖动列边界调整宽度  ·  双击编辑")
+                            .size(11.)
+                            .color(MUTED),
+                    );
+                });
+            }
+        });
     }
     fn draw_draft(&mut self, ui: &mut egui::Ui, target: Target) {
         let mut changed = false;
@@ -209,17 +309,85 @@ impl ProjectPanel {
     }
 }
 
-fn clipped_text(ui: &egui::Ui, r: Rect, text: &str, color: Color32, font: FontId) {
-    if r.width() > 0. {
-        ui.painter().with_clip_rect(r).text(
-            r.left_center(),
-            Align2::LEFT_CENTER,
-            text,
-            font,
-            color,
-        );
+// Paint truncation with an actual ellipsis, rather than clipping a partial
+// glyph at the column boundary. Full key/value is revealed only on intentional
+// hover or copy of the displayed row.
+pub(super) fn clipped_text(ui: &egui::Ui, r: Rect, text: &str, color: Color32, font: FontId) {
+    if r.width() <= 0. || r.height() <= 0. {
+        return;
     }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap.max_width = r.width();
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    ui.painter().with_clip_rect(r).galley(
+        egui::pos2(r.left(), r.center().y - galley.rect.height() * 0.5),
+        galley,
+        color,
+    );
 }
+
+const TABLE_MIN: f32 = 420.;
+const MIN_KEY: f32 = 78.;
+const MIN_VALUE: f32 = 116.;
+const MIN_SOURCE: f32 = 150.;
+
+fn boundaries(width: f32, columns: [f32; 2]) -> [f32; 2] {
+    let key = (width * columns[0]).clamp(MIN_KEY, (width - MIN_SOURCE - MIN_VALUE).max(MIN_KEY));
+    let source =
+        (width * columns[1]).clamp(key + MIN_VALUE, (width - MIN_SOURCE).max(key + MIN_VALUE));
+    [key, source]
+}
+
+fn resize_columns(ui: &mut egui::Ui, r: Rect, columns: &mut [f32; 2]) -> [f32; 2] {
+    let mut ends = boundaries(r.width(), *columns);
+    for index in 0..2 {
+        let x = r.left() + ends[index];
+        let handle =
+            Rect::from_center_size(egui::pos2(x, r.center().y), Vec2::new(12., r.height()));
+        let drag = ui
+            .interact(
+                handle,
+                ui.id().with(("project-property-resize", index)),
+                Sense::drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text("拖动调整列宽");
+        if drag.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                let pos = pos.x - r.left();
+                ends[index] = if index == 0 {
+                    pos.clamp(MIN_KEY, ends[1] - MIN_VALUE)
+                } else {
+                    pos.clamp(ends[0] + MIN_VALUE, r.width() - MIN_SOURCE)
+                };
+                *columns = [ends[0] / r.width(), ends[1] / r.width()];
+            }
+        }
+        let x = r.left() + ends[index];
+        ui.painter().line_segment(
+            [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+            Stroke::new(1_f32, LINE),
+        );
+        for dy in [-4., 0., 4.] {
+            ui.painter().circle_filled(
+                egui::pos2(x - 6., r.center().y + dy),
+                1.,
+                if drag.hovered() || drag.dragged() {
+                    BLUE
+                } else {
+                    MUTED
+                },
+            );
+        }
+    }
+    ends
+}
+
+#[allow(clippy::too_many_arguments)]
 fn property_table(
     ui: &mut egui::Ui,
     db: &ProjectDb,
@@ -227,38 +395,58 @@ fn property_table(
     props: &[Effective],
     max_height: f32,
     read_only: bool,
+    columns: &mut [f32; 2],
+    selected: &mut Option<(Target, String)>,
 ) -> Option<PropAction> {
     let mut action = None;
+    if selected
+        .as_ref()
+        .is_some_and(|(target, key)| *target != t || !props.iter().any(|p| p.key == *key))
+    {
+        *selected = None;
+    }
     Frame::new()
         .stroke(Stroke::new(1_f32, LINE))
-        .corner_radius(5)
+        .corner_radius(6)
         .show(ui, |ui| {
-            let width = ui.available_width().max(70.);
-            let compact = width < 320.;
-            let key_w = (width * 0.28).max(60.);
-            let value_w = (width * 0.42).max(74.);
-            let source_x = (key_w + value_w).min(width - 55.);
-            if !compact {
-                let (r, _) = ui.allocate_exact_size(Vec2::new(width, 30.), Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(r, 3., BG);
-                for (x, name) in [(8., "名称"), (key_w + 6., "值"), (source_x + 4., "来源")] {
-                    p.text(
-                        r.left_center() + Vec2::new(x, 0.),
-                        Align2::LEFT_CENTER,
+            ui.spacing_mut().item_spacing.y = 0.;
+            let width = ui.available_width().max(1.);
+            let compact = width < TABLE_MIN;
+            let [key_w, source_x] = if compact {
+                [width, width]
+            } else {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(width, 33.), Sense::hover());
+                ui.painter().rect_filled(r, 4., BG);
+                let ends = resize_columns(ui, r, columns);
+                for (from, to, name) in [
+                    (0., ends[0], "名称"),
+                    (ends[0], ends[1], "值"),
+                    (ends[1], width, "来源"),
+                ] {
+                    clipped_text(
+                        ui,
+                        Rect::from_min_max(
+                            egui::pos2(r.left() + from + 10., r.top()),
+                            egui::pos2(
+                                (r.left() + to - 12.).max(r.left() + from + 10.),
+                                r.bottom(),
+                            ),
+                        ),
                         name,
-                        heading(12.),
-                        TEXT,
+                        MUTED,
+                        FontId::proportional(12.),
                     );
                 }
-            }
+                ends
+            };
+            let row_height = if compact { 72. } else { 39. };
             egui::ScrollArea::vertical()
                 .id_salt(("property-table", t))
                 .max_height(max_height)
                 .auto_shrink([false, true])
-                .show(ui, |ui| {
+                .show_rows(ui, row_height, props.len(), |ui, range| {
                     if props.is_empty() {
-                        ui.add_space(16.);
+                        ui.add_space(12.);
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new("暂无键值，点击上方新建。")
@@ -266,9 +454,9 @@ fn property_table(
                                     .size(13.),
                             );
                         });
-                        ui.add_space(16.);
+                        ui.add_space(12.);
                     }
-                    for prop in props {
+                    for prop in &props[range] {
                         let own = prop.source == t.id;
                         let source = if own {
                             "当前节点"
@@ -278,153 +466,261 @@ fn property_table(
                                 id: prop.source,
                             })
                         };
-                        let row_height = if compact { 65. } else { 38. };
                         let (r, _) =
                             ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
-                        let act_rect = if compact {
-                            Rect::from_min_max(
-                                egui::pos2(r.right() - 48., r.bottom() - 27.),
-                                r.right_bottom() - Vec2::new(3., 3.),
-                            )
+                        let action_w = (width / 3.).min(45.);
+                        let action_top = if compact {
+                            r.bottom() - 25.
                         } else {
-                            Rect::from_min_max(
-                                egui::pos2(r.right() - 43., r.top() + 4.),
-                                r.right_bottom() - Vec2::new(3., 4.),
-                            )
+                            r.top() + 4.
                         };
-                        let main_rect = Rect::from_min_max(
-                            r.min,
-                            egui::pos2(
-                                if compact { r.right() } else { act_rect.left() },
-                                if compact { act_rect.top() } else { r.bottom() },
-                            ),
+                        let right_rect = Rect::from_min_max(
+                            egui::pos2(r.right() - action_w, action_top),
+                            r.right_bottom(),
                         );
-                        let response = ui.interact(
-                            main_rect,
-                            ui.id().with((t, &prop.key, "prop")),
-                            if own && !read_only {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            },
-                        );
-                        let action_button_response = ui.interact(
-                            act_rect,
-                            ui.id().with((t, &prop.key, "prop-action")),
+                        let copy_rect = right_rect.translate(Vec2::new(-action_w, 0.));
+                        let main_rect = if compact {
+                            Rect::from_min_max(r.min, egui::pos2(r.right(), action_top))
+                        } else {
+                            Rect::from_min_max(r.min, egui::pos2(copy_rect.left(), r.bottom()))
+                        };
+                        let id = ui.id().with((t, &prop.key, "prop"));
+                        let response = ui.interact(main_rect, id, Sense::click());
+                        let copy = ui.interact(copy_rect, id.with("copy"), Sense::click());
+                        let change = ui.interact(
+                            right_rect,
+                            id.with("change"),
                             if read_only {
                                 Sense::hover()
                             } else {
                                 Sense::click()
                             },
                         );
-                        let p = ui.painter();
-                        if response.hovered() || action_button_response.hovered() {
-                            p.rect_filled(r, 0., HOVER);
+                        let over = response.hovered()
+                            || copy.hovered()
+                            || change.hovered()
+                            || ui.rect_contains_pointer(r);
+                        let is_selected = selected
+                            .as_ref()
+                            .is_some_and(|(target, key)| *target == t && *key == prop.key);
+                        let focused =
+                            response.has_focus() || copy.has_focus() || change.has_focus();
+                        if response.clicked() {
+                            response.request_focus();
+                            *selected = Some((t, prop.key.clone()));
                         }
-                        let key_color = if own { TEXT } else { MUTED };
-                        let value_color = if own { TEXT } else { MUTED };
-                        let display_value = prop.value.replace(['\r', '\n'], " ");
-                        let font = FontId::proportional(13.);
-                        if compact {
-                            let top = Rect::from_min_size(
-                                r.min + Vec2::new(8., 4.),
-                                Vec2::new(width - 16., 20.),
+                        if is_selected || over || focused {
+                            ui.painter().rect_filled(
+                                r,
+                                0.,
+                                if is_selected || focused {
+                                    SELECT_ROW
+                                } else {
+                                    HOVER
+                                },
                             );
-                            clipped_text(ui, top, &prop.key, key_color, heading(13.));
-                            clipped_text(
-                                ui,
-                                top.translate(Vec2::new(0., 20.)),
-                                &display_value,
-                                value_color,
-                                font.clone(),
-                            );
-                            let src = Rect::from_min_max(
-                                egui::pos2(r.left() + 8., r.bottom() - 24.),
-                                egui::pos2(act_rect.left() - 5., r.bottom() - 3.),
-                            );
-                            clipped_text(ui, src, source, MUTED, FontId::proportional(11.));
-                        } else {
-                            clipped_text(
-                                ui,
-                                Rect::from_min_max(
-                                    r.min + Vec2::new(8., 0.),
-                                    egui::pos2(r.left() + key_w - 5., r.bottom()),
-                                ),
-                                &prop.key,
-                                key_color,
-                                font.clone(),
-                            );
-                            clipped_text(
-                                ui,
-                                Rect::from_min_max(
-                                    r.min + Vec2::new(key_w + 6., 0.),
-                                    egui::pos2(r.left() + source_x - 5., r.bottom()),
-                                ),
-                                &display_value,
-                                value_color,
-                                font.clone(),
-                            );
-                            let src = Rect::from_min_max(
-                                egui::pos2(r.left() + source_x + 4., r.top() + 9.),
-                                egui::pos2(act_rect.left() - 3., r.bottom() - 9.),
-                            );
-                            if src.width() > 15. {
-                                p.rect_filled(src, 4., BG);
-                                clipped_text(
-                                    ui,
-                                    src.shrink2(Vec2::new(3., 0.)),
-                                    source,
-                                    MUTED,
-                                    FontId::proportional(11.),
+                            if is_selected || focused {
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(r.min, Vec2::new(2., r.height())),
+                                    0.,
+                                    BLUE,
                                 );
                             }
-                            p.line_segment(
-                                [
-                                    r.left_top() + Vec2::new(key_w, 0.),
-                                    r.left_bottom() + Vec2::new(key_w, 0.),
-                                ],
-                                Stroke::new(1_f32, LINE),
-                            );
-                            p.line_segment(
-                                [
-                                    r.left_top() + Vec2::new(source_x, 0.),
-                                    r.left_bottom() + Vec2::new(source_x, 0.),
-                                ],
-                                Stroke::new(1_f32, LINE),
-                            );
                         }
-                        if !read_only {
-                            p.text(
-                                act_rect.center(),
-                                Align2::CENTER_CENTER,
-                                if own { "删除" } else { "覆盖" },
-                                FontId::proportional(12.),
-                                if own { RED } else { BLUE },
-                            );
-                            if action_button_response.clicked() {
-                                action = Some(if own {
-                                    PropAction::Delete(prop.key.clone())
-                                } else {
-                                    PropAction::Override(prop.key.clone())
-                                });
-                            } else if own && response.clicked() {
-                                action =
-                                    Some(PropAction::Edit(prop.key.clone(), prop.value.clone()));
-                            }
-                        }
-                        let hint = if own {
-                            "点击编辑本地键值".to_owned()
+                        let fg = if own { TEXT } else { MUTED };
+                        let value = prop.value.replace(['\r', '\n'], " ");
+                        let value_font = if value.is_ascii() {
+                            FontId::monospace(12.5)
                         } else {
-                            format!(
-                                "继承自：{}；点击覆盖创建本地键值。",
-                                db.path(Target {
-                                    area: t.area,
-                                    id: prop.source
-                                })
+                            FontId::proportional(13.)
+                        };
+                        let (key_rect, value_rect, src_rect) = if compact {
+                            (
+                                Rect::from_min_size(
+                                    r.min + Vec2::new(8., 2.),
+                                    Vec2::new((width - 16.).max(0.), 22.),
+                                ),
+                                Rect::from_min_size(
+                                    r.min + Vec2::new(8., 24.),
+                                    Vec2::new((width - 16.).max(0.), 21.),
+                                ),
+                                Rect::from_min_max(
+                                    egui::pos2(r.left() + 8., action_top),
+                                    egui::pos2(
+                                        (copy_rect.left() - 3.).max(r.left() + 8.),
+                                        r.bottom() - 2.,
+                                    ),
+                                ),
+                            )
+                        } else {
+                            for x in [key_w, source_x] {
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(r.left() + x, r.top()),
+                                        egui::pos2(r.left() + x, r.bottom()),
+                                    ],
+                                    Stroke::new(1_f32, LINE),
+                                );
+                            }
+                            (
+                                Rect::from_min_max(
+                                    r.min + Vec2::new(10., 0.),
+                                    egui::pos2(r.left() + key_w - 7., r.bottom()),
+                                ),
+                                Rect::from_min_max(
+                                    r.min + Vec2::new(key_w + 10., 0.),
+                                    egui::pos2(r.left() + source_x - 7., r.bottom()),
+                                ),
+                                Rect::from_min_max(
+                                    egui::pos2(r.left() + source_x + 5., r.top() + 8.),
+                                    egui::pos2(
+                                        (copy_rect.left() - 3.).max(r.left() + source_x + 5.),
+                                        r.bottom() - 8.,
+                                    ),
+                                ),
                             )
                         };
-                        response.on_hover_text(hint);
-                        p.line_segment(
+                        clipped_text(
+                            ui,
+                            key_rect,
+                            &prop.key,
+                            fg,
+                            if compact {
+                                heading(13.)
+                            } else {
+                                FontId::proportional(13.)
+                            },
+                        );
+                        clipped_text(ui, value_rect, &value, fg, value_font);
+                        if src_rect.width() > 8. {
+                            ui.painter().rect_filled(src_rect, 4., BG);
+                            clipped_text(
+                                ui,
+                                src_rect.shrink2(Vec2::new(4., 0.)),
+                                source,
+                                MUTED,
+                                FontId::proportional(11.),
+                            );
+                        }
+                        if over || is_selected || focused {
+                            for (rect, label, color) in [
+                                (copy_rect, "复制", MUTED),
+                                (
+                                    right_rect,
+                                    if own { "删除" } else { "覆盖" },
+                                    if own { RED } else { BLUE },
+                                ),
+                            ] {
+                                if label == "复制" || !read_only {
+                                    ui.painter().with_clip_rect(rect).text(
+                                        rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        label,
+                                        FontId::proportional(11.),
+                                        color,
+                                    );
+                                }
+                            }
+                        }
+                        copy.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "复制完整值")
+                        });
+                        change.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                !read_only,
+                                if own {
+                                    "删除键值"
+                                } else {
+                                    "覆盖继承键值"
+                                },
+                            )
+                        });
+                        if copy.clicked() {
+                            ui.ctx().copy_text(prop.value.clone());
+                        }
+                        if !read_only && change.clicked() {
+                            action = Some(if own {
+                                PropAction::Delete(prop.key.clone())
+                            } else {
+                                PropAction::Override(prop.key.clone())
+                            });
+                        }
+                        let enter =
+                            response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if own && !read_only && (response.double_clicked() || enter) {
+                            action = Some(PropAction::Edit(prop.key.clone(), prop.value.clone()));
+                        }
+                        response.clone().context_menu(|ui| {
+                            if ui.button("复制完整值").clicked() {
+                                ui.ctx().copy_text(prop.value.clone());
+                                ui.close_menu();
+                            }
+                            if !read_only {
+                                if own && ui.button("编辑键值").clicked() {
+                                    action = Some(PropAction::Edit(
+                                        prop.key.clone(),
+                                        prop.value.clone(),
+                                    ));
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(if own {
+                                        "删除键值"
+                                    } else {
+                                        "覆盖继承键值"
+                                    })
+                                    .clicked()
+                                {
+                                    action = Some(if own {
+                                        PropAction::Delete(prop.key.clone())
+                                    } else {
+                                        PropAction::Override(prop.key.clone())
+                                    });
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        // Full value only for this visible row; inherited entries
+                        // still obey the existing visual toggle.
+                        // Anchor below the entire row, including the compact
+                        // action strip, rather than covering the copy/delete buttons.
+                        let mut tooltip = response;
+                        tooltip.rect = r;
+                        tooltip.on_hover_ui(|ui| {
+                            ui.set_max_width(640.);
+                            ui.label(RichText::new(&prop.key).strong());
+                            egui::ScrollArea::vertical()
+                                .id_salt(("property-value-tooltip", t, &prop.key))
+                                .max_height(300.)
+                                .show(ui, |ui| {
+                                    ui.label(&prop.value);
+                                });
+                            ui.label(
+                                RichText::new(if own {
+                                    "双击或 Enter 编辑".to_owned()
+                                } else {
+                                    format!(
+                                        "继承自：{}",
+                                        db.path(Target {
+                                            area: t.area,
+                                            id: prop.source
+                                        })
+                                    )
+                                })
+                                .size(11.)
+                                .color(MUTED),
+                            );
+                        });
+                        copy.on_hover_text("复制完整值");
+                        if !read_only {
+                            change.on_hover_text(if own {
+                                "删除键值"
+                            } else {
+                                "覆盖继承键值"
+                            });
+                        }
+                        ui.painter().line_segment(
                             [r.left_bottom(), r.right_bottom()],
                             Stroke::new(1_f32, LINE),
                         );

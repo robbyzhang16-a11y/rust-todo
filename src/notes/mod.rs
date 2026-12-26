@@ -30,11 +30,28 @@ pub struct NoteWorkspace {
     rename_text: String,
     rename_focus: bool,
     search: String,
+    wrap_text: bool,
     bash_command: Option<String>,
     ai_excerpt: Option<NoteExcerpt>,
     menu_excerpt: Option<NoteExcerpt>,
 }
 impl NoteWorkspace {
+    pub(crate) fn footer_status(&self) -> (String, bool) {
+        (
+            format!(
+                "{} 个打开的笔记  |  本地存储 · {}",
+                self.db.tabs.len(),
+                if self.load_failed || self.error.is_some() {
+                    "请检查保存状态"
+                } else if self.dirty {
+                    "自动保存中…"
+                } else {
+                    "已就绪"
+                }
+            ),
+            self.load_failed || self.error.is_some(),
+        )
+    }
     pub(crate) fn validate_backup(path: &std::path::Path) -> Result<(), String> {
         NoteDb::load(path).map(|_| ())
     }
@@ -59,6 +76,7 @@ impl NoteWorkspace {
                 rename_text: String::new(),
                 rename_focus: false,
                 search: String::new(),
+                wrap_text: true,
                 bash_command: None,
                 ai_excerpt: None,
                 menu_excerpt: None,
@@ -76,6 +94,7 @@ impl NoteWorkspace {
                 rename_text: String::new(),
                 rename_focus: false,
                 search: String::new(),
+                wrap_text: true,
                 bash_command: None,
                 ai_excerpt: None,
                 menu_excerpt: None,
@@ -97,6 +116,7 @@ impl NoteWorkspace {
             rename_text: String::new(),
             rename_focus: false,
             search: String::new(),
+            wrap_text: true,
             bash_command: None,
             ai_excerpt: None,
             menu_excerpt: None,

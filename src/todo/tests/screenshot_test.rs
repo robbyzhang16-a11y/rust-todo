@@ -69,6 +69,7 @@ fn optional_ui_snapshot() {
         a.todo.message = "本地存储 · 已保存".into();
         a
     };
+    app.chat.visible = false;
     app.todo.draft.as_mut().unwrap().task.description.clear();
     app.todo
         .draft
@@ -91,6 +92,7 @@ fn optional_ui_snapshot() {
             .unwrap()
             .native_pixels_per_point = Some(1.5);
         let output = ctx.run(raw, |ctx| {
+            app.status_bar(ctx, Local::now());
             app.navigation(ctx);
             let _ = app.todo.detail(ctx);
             app.todo.main_panel(ctx, Local::now(), &mut app.updates);

@@ -84,53 +84,66 @@ pub(in crate::chat) fn render_code_block(
     let width = ui.available_width().max(36.);
     let (shown, truncated) = code_preview(code);
     Frame::new()
-        .fill(Color32::from_rgb(246, 247, 248))
+        .fill(BG)
         .stroke(Stroke::new(1_f32, LINE))
         .corner_radius(7)
-        .inner_margin(egui::Margin::symmetric(9, 7))
         .show(ui, |ui| {
-            ui.set_min_width((width - 20.).max(14.));
-            ui.set_max_width((width - 20.).max(14.));
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(abbrev(language, 30))
-                        .monospace()
-                        .size(12.)
-                        .color(MUTED),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let copy = ui
-                        .add(
-                            egui::Button::new(RichText::new("复制").size(11.).color(MUTED))
-                                .frame(false),
-                        )
-                        .on_hover_text("复制完整代码");
-                    if copy.clicked() {
-                        ui.ctx().copy_text(code.to_owned());
+            // Two-tone code card: a compact copy header, then reflowing body.
+            // Inner content stays at the available card width at every DPI.
+            ui.set_min_width((width - 2.).max(14.));
+            ui.set_max_width((width - 2.).max(14.));
+            ui.spacing_mut().item_spacing.y = 0.;
+            Frame::new()
+                .fill(Color32::from_rgb(240, 240, 238))
+                .corner_radius(egui::CornerRadius {
+                    nw: 6,
+                    ne: 6,
+                    sw: 0,
+                    se: 0,
+                })
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_width((width - 22.).max(12.));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(abbrev(language, 30)).size(12.).color(MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("复制").size(11.).color(MUTED))
+                                        .frame(false),
+                                )
+                                .on_hover_text("复制完整代码")
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(code.to_owned());
+                            }
+                        });
+                    });
+                });
+            ui.separator();
+            Frame::new()
+                .inner_margin(egui::Margin::symmetric(10, 9))
+                .show(ui, |ui| {
+                    ui.set_width((width - 22.).max(12.));
+                    let mut job = egui::text::LayoutJob::simple(
+                        shown,
+                        FontId::monospace(12.5),
+                        TEXT,
+                        ui.available_width().max(1.),
+                    );
+                    job.wrap.break_anywhere = true;
+                    ui.push_id(("chat-code", index), |ui| {
+                        let galley = ui.painter().layout_job(job);
+                        ui.add(egui::Label::new(galley).selectable(true));
+                    });
+                    if truncated {
+                        ui.label(
+                            RichText::new("代码预览已截断，点击复制获取完整代码")
+                                .size(11.)
+                                .color(MUTED),
+                        );
                     }
                 });
-            });
-            ui.add_space(3.);
-            // Reflow long lines at the current panel width. The clipboard still
-            // preserves the exact original code, including indentation and newlines.
-            let mut job = egui::text::LayoutJob::simple(
-                shown,
-                FontId::monospace(12.5),
-                TEXT,
-                ui.available_width().max(1.),
-            );
-            job.wrap.break_anywhere = true;
-            ui.push_id(("chat-code", index), |ui| {
-                let galley = ui.painter().layout_job(job);
-                ui.add(egui::Label::new(galley).selectable(true));
-            });
-            if truncated {
-                ui.label(
-                    RichText::new("代码预览已截断，点击复制获取完整代码")
-                        .size(11.)
-                        .color(MUTED),
-                );
-            }
         });
 }
 

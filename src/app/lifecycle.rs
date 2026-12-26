@@ -101,6 +101,7 @@ impl eframe::App for TodoApp {
             }
         }
         self.chat.poll();
+        self.status_bar(ctx, now);
         self.navigation(ctx);
         self.right.show(ctx, &mut self.chat);
         if let Some(id) = self.chat.take_open_task() {

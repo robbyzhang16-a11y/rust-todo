@@ -94,6 +94,9 @@ pub struct ProjectPanel {
     next_save: Option<Instant>,
     error: Option<String>,
     show_inherited: bool,
+    // Presentation-only state; never writes registry data or affects AI resolution.
+    property_columns: [f32; 2],
+    selected_property: Option<(Target, String)>,
     clipboard: Option<ProjectClip>,
     clipboard_notice: String,
     paste_press_seen: bool,
@@ -105,6 +108,20 @@ pub struct ProjectPanel {
     dialog_error: String,
 }
 impl ProjectPanel {
+    pub(crate) fn footer_status(&self) -> (String, bool) {
+        let target = self.selected(Area::Projects);
+        let status = if self.error.is_some() {
+            "请检查保存状态"
+        } else if self.dirty || self.draft.as_ref().is_some_and(PropertyDraft::dirty) {
+            "自动保存中…"
+        } else {
+            "已就绪"
+        };
+        (
+            format!("当前节点：{}  |  本地存储 · {status}", self.db.path(target)),
+            self.error.is_some(),
+        )
+    }
     pub(crate) fn validate_backup(path: &std::path::Path) -> Result<(), String> {
         ProjectDb::load(path).map(|_| ())
     }
@@ -132,6 +149,8 @@ impl ProjectPanel {
             next_save: None,
             error,
             show_inherited: false,
+            property_columns: [0.28, 0.78],
+            selected_property: None,
             clipboard: None,
             clipboard_notice: String::new(),
             paste_press_seen: false,

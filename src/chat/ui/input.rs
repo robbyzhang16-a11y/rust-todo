@@ -150,7 +150,7 @@ pub(super) fn chat_input_with_id(
             .desired_rows(2)
             .frame(false)
             .margin(egui::Margin::symmetric(1, 3))
-            .hint_text("向 AI 提问…（Enter 发送）"),
+            .hint_text("向 AI 提问…（Enter 发送，Shift+Enter 换行）"),
     );
     if enabled && *focus {
         input.request_focus();

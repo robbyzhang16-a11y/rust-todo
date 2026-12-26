@@ -8,6 +8,18 @@ use eframe::egui::{
 
 impl NoteWorkspace {
     pub(super) fn list(&mut self, ui: &mut egui::Ui) {
+        let search = |ui: &mut egui::Ui, this: &mut Self| {
+            let available = ui.available_width().max(36.);
+            if !this.search.is_empty() && ui.add(quiet_button("清除")).clicked() {
+                this.search.clear();
+            }
+            ui.add(
+                TextEdit::singleline(&mut this.search)
+                    .id_salt("all-notes-search")
+                    .desired_width(available.min(ui.available_width()).min(300.).max(36.))
+                    .hint_text("搜索所有笔记标题或正文…"),
+            );
+        };
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("全部笔记").font(heading(20.)).color(TEXT));
             ui.label(
@@ -15,18 +27,12 @@ impl NoteWorkspace {
                     .size(12.)
                     .color(MUTED),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let search_width = ui.available_width().min(300.).max(100.);
-                if !self.search.is_empty() && ui.add(quiet_button("清除")).clicked() {
-                    self.search.clear();
-                }
-                ui.add(
-                    TextEdit::singleline(&mut self.search)
-                        .id_salt("all-notes-search")
-                        .desired_width(search_width.min(ui.available_width()))
-                        .hint_text("搜索所有笔记标题或正文…"),
-                );
-            });
+            if ui.available_width() > 260. {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| search(ui, self));
+            } else {
+                ui.end_row();
+                search(ui, self);
+            }
         });
         ui.separator();
         let mut selected = None;

@@ -2,7 +2,10 @@
 use super::{
     chat_column,
     input::{chat_input_with_id, recall_input_with_id},
-    widgets::{chat_icon, paint_note_icon, reference_label, reference_tooltip, Icon},
+    widgets::{
+        chat_icon, flat_menu, paint_attachment, paint_note_icon, reference_label,
+        reference_tooltip, Icon,
+    },
 };
 use crate::chat::{
     agent::ToolOp,
@@ -12,32 +15,42 @@ use crate::chat::{
     native_interaction::{ModelChoice, NativeInput},
     ChatPanel,
 };
-use crate::theme::{action_button, heading, BG, BLUE, LINE, MUTED, RED, SELECT_ROW, TEXT};
+use crate::theme::{
+    action_button, heading, quiet_button, BG, BLUE, LINE, MUTED, RED, SELECT_ROW, TEXT,
+};
 use eframe::egui::{self, Align, Color32, Context, Frame, Layout, RichText, Sense, Stroke, Vec2};
 
 /// Keep diagnostics small and wrap naturally with the resizable Chat column.
 /// Exact native counts and the meaning of Skill evidence live in tooltips.
 fn native_metrics_row(ui: &mut egui::Ui, metrics: &NativeMetrics, connected: bool) {
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
-        let (connection, color) = if connected {
-            ("Codex 已连接", BLUE)
+        ui.spacing_mut().item_spacing = Vec2::new(7., 2.);
+        let color = if connected {
+            Color32::from_rgb(91, 142, 108)
         } else {
-            ("Codex 未连接", MUTED)
+            MUTED
         };
-        ui.label(RichText::new(connection).size(10.5).color(color))
-            .on_hover_text(
-                "Codex 后台连接状态。首次发送时启动，后续复用；断开后下一次显式发送才会重连。",
-            );
-        for (label, tooltip) in [
-            (metrics.effort_label(), metrics.effort_tooltip()),
-            (metrics.token_label(), metrics.token_tooltip()),
-            (metrics.context_label(), metrics.context_tooltip()),
-            (metrics.skill_label(), metrics.skill_tooltip()),
-        ] {
-            ui.label(RichText::new(label).size(10.5).color(MUTED))
-                .on_hover_text(tooltip);
-        }
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3., color);
+        ui.label(
+            RichText::new(if connected { "已连接" } else { "未连接" })
+                .size(10.5)
+                .color(color),
+        )
+        .on_hover_text("Codex 后台连接状态。首次发送启动，断开后下一次显式发送才会重连。");
+        ui.label(
+            RichText::new(metrics.context_label())
+                .size(10.5)
+                .color(color),
+        )
+        .on_hover_text(format!(
+            "{}\n\n{}\n{}\n\n{}\n{}",
+            metrics.context_tooltip(),
+            metrics.token_label(),
+            metrics.token_tooltip(),
+            metrics.skill_label(),
+            metrics.skill_tooltip()
+        ));
     });
 }
 
@@ -116,18 +129,13 @@ pub(super) fn model_picker(ui: &mut egui::Ui, settings: &mut Settings, models: &
 
 /// Compact composer control. Direct selections save only on a click; custom
 /// text entry remains in the main settings view.
-fn quick_model_picker(
-    ui: &mut egui::Ui,
-    candidate: &mut Settings,
-    models: &[ModelChoice],
-    observed: &str,
-) {
+fn quick_model_picker(ui: &mut egui::Ui, candidate: &mut Settings, models: &[ModelChoice]) {
     ui.label(RichText::new("下一轮模型").strong().size(11.5));
     let before = candidate.model.clone();
     ui.selectable_value(&mut candidate.model, String::new(), "本机 / 会话默认");
     egui::ScrollArea::vertical()
         .id_salt("native-model-quick-list")
-        .max_height(150.)
+        .max_height(180.)
         .show(ui, |ui| {
             for model in models {
                 ui.selectable_value(
@@ -148,7 +156,13 @@ fn quick_model_picker(
                 .color(MUTED),
         );
     }
-    ui.separator();
+}
+fn quick_effort_picker(
+    ui: &mut egui::Ui,
+    candidate: &mut Settings,
+    models: &[ModelChoice],
+    observed: &str,
+) {
     ui.label(RichText::new("下一轮推理强度").strong().size(11.5));
     ui.selectable_value(&mut candidate.effort, String::new(), "本机 / 会话默认");
     let id = if candidate.model.is_empty() {
@@ -300,104 +314,84 @@ impl ChatPanel {
                                 .inner;
                             ui.add_space(2.);
                             ui.separator();
-                            // Scope native metrics to the selected session.
-                            // A persistent server may still be connected while
-                            // the user is viewing another thread's history.
-                            let unknown = NativeMetrics::default();
-                            let observed =
-                                if self.metrics.matches(self.log.native_thread.as_deref()) {
-                                    &self.metrics
-                                } else {
-                                    &unknown
-                                };
-                            native_metrics_row(ui, observed, self.codex_connected());
-                            let native_model = observed.model.clone();
-                            let mut send = false;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.;
-                                let buttons_width = if busy { 62. } else { 30. };
-                                let width = (ui.available_width() - buttons_width - 4.).max(40.);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(width, 28.),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.set_width(width);
-                                        let native = native_model.as_deref();
-                                        let recorded_model = (!self.log.model.is_empty()
-                                            && self.log.native_thread.is_some())
-                                        .then_some(self.log.model.as_str());
-                                        let model =
-                                            native.or(recorded_model).unwrap_or_else(|| {
-                                                if self.settings.model.trim().is_empty() {
-                                                    "Codex · 默认模型"
-                                                } else {
-                                                    &self.settings.model
-                                                }
-                                            });
-                                        let model_source = if native.is_some() {
-                                            "Codex 原生报告模型"
-                                        } else if recorded_model.is_some() {
-                                            "会话上次记录模型"
-                                        } else {
-                                            "应用配置（等待 Codex 报告）"
-                                        };
-                                        let permission = if self.run_full_access.unwrap_or(self.settings.full_access) {
-                                            "Full Access"
-                                        } else {
-                                            "确认模式"
-                                        };
-                                        let mut candidate = self.settings.clone();
-                                        ui.add_enabled_ui(!busy, |ui| {
-                                            ui.menu_button(
-                                                RichText::new(if candidate.model.is_empty() {model.chars().take(18).collect::<String>()} else {format!("{} ▾", candidate.model.chars().take(16).collect::<String>())}).size(11.5).color(MUTED),
-                                                |ui| {
-                                                    ui.set_max_width(360.);
-                                                    ui.label(format!("当前：{model} · {model_source}"));
-                                                    ui.label("以下设置应用于下一次发送");
-                                                    quick_model_picker(ui, &mut candidate, &self.native_models, model);
-                                                    if ui.button("更多设置…").clicked() {
-                                                        self.settings_request = true;
-                                                        ui.close_menu();
-                                                    }
-                                                }
-                                            ).response.on_hover_text(format!("当前：{model} · {model_source}（点击切换下一轮模型及推理强度）"));
+                            let unknown=NativeMetrics::default();
+                            let observed=if self.metrics.matches(self.log.native_thread.as_deref()) {&self.metrics}else{&unknown};
+                            let native_model=observed.model.clone();
+                            let native_effort=observed.effort_label();
+                            let native_effort_tip=observed.effort_tooltip();
+                            let mut send=false;
+                            ui.horizontal(|ui|{
+                                ui.spacing_mut().item_spacing.x=3.;
+                                let buttons_width=if busy{65.}else{32.};
+                                let width=(ui.available_width()-buttons_width-4.).max(36.);
+                                ui.allocate_ui_with_layout(Vec2::new(width,30.),Layout::left_to_right(Align::Center),|ui|{
+                                    ui.set_width(width);
+                                    ui.horizontal_wrapped(|ui|{
+                                        ui.spacing_mut().item_spacing=Vec2::new(3.,2.);
+                                        let native=native_model.as_deref();
+                                        let recorded_model=(!self.log.model.is_empty()&&self.log.native_thread.is_some()).then_some(self.log.model.as_str());
+                                        let model=native.or(recorded_model).unwrap_or_else(||if self.settings.model.trim().is_empty(){"默认模型"}else{&self.settings.model});
+                                        let model_source=if native.is_some(){"Codex 原生报告模型"}else if recorded_model.is_some(){"会话上次记录模型"}else{"应用配置（等待 Codex 报告）"};
+                                        let permission=if self.run_full_access.unwrap_or(self.settings.full_access){"Full Access"}else{"确认模式"};
+                                        let mut candidate=self.settings.clone();
+                                        let model_label=if candidate.model.is_empty(){model}else{&candidate.model};
+                                        let compact=width<300.;
+                                        let attachment=flat_menu(ui,RichText::new("   ").size(14.),|ui|{
+                                            ui.label("添加引用");
+                                            ui.label("在笔记或项目中选中内容，右键添加到 AI，或按 Ctrl+Q。");
+                                            if !self.references.is_empty(){ui.label(format!("已添加 {} 项引用",self.references.len()));}
+                                        }).response;
+                                        paint_attachment(ui,attachment.rect);
+                                        attachment.on_hover_text("添加笔记 / 项目引用的方法");
+                                        let model_text=crate::chat::abbrev(model_label,if compact{10}else{22});
+                                        ui.add_enabled_ui(!busy,|ui|{
+                                            flat_menu(ui,RichText::new(model_text).size(11.5).color(MUTED),|ui|{
+                                                ui.set_max_width(360.);
+                                                ui.label(format!("当前：{model} · {model_source}"));
+                                                quick_model_picker(ui,&mut candidate,&self.native_models);
+                                                if ui.button("更多设置…").clicked(){self.settings_request=true;ui.close_menu();}
+                                            }).response.on_hover_text(format!("当前：{model} · {model_source}（切换下一轮模型）"));
+                                            let effort_label=if candidate.effort.is_empty(){native_effort.strip_prefix("推理 ").unwrap_or(&native_effort).to_owned()}else{crate::chat::abbrev(&candidate.effort,7)};
+                                            flat_menu(ui,RichText::new(effort_label).size(11.5).color(MUTED),|ui|{
+                                                quick_effort_picker(ui,&mut candidate,&self.native_models,model);
+                                                if ui.button("更多设置…").clicked(){self.settings_request=true;ui.close_menu();}
+                                            }).response.on_hover_text(format!("{}\n点击切换下一轮推理强度",native_effort_tip));
                                         });
-                                        if candidate != self.settings && !busy {
-                                            match candidate.save(&self.dir.join(SETTINGS_FILE)) {
-                                                Ok(()) => self.settings = candidate,
-                                                Err(e) => self.message = format!("模型配置保存失败：{e}"),
-                                            }
+                                        if candidate!=self.settings && !busy{
+                                            match candidate.save(&self.dir.join(SETTINGS_FILE)){Ok(())=>self.settings=candidate,Err(e)=>self.message=format!("模型配置保存失败：{e}")}
                                         }
-                                        ui.label(RichText::new(permission).size(11.).color(MUTED))
-                                            .on_hover_text(
-                                                "Codex 沙箱、审批和应用工具权限；可在统一设置修改",
-                                            );
-                                    },
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let can_send = !self.input.trim().is_empty()
-                                        || !self.references.is_empty();
-                                    send = chat_icon(
-                                        ui,
-                                        Icon::Send,
-                                        can_send,
-                                        if busy {
-                                            "追加消息（Enter）"
-                                        } else {
-                                            "发送（Enter）"
-                                        },
-                                    )
-                                    .clicked();
-                                    if busy && chat_icon(ui, Icon::Stop, true, "停止生成").clicked()
-                                    {
-                                        self.cancel_run();
-                                    }
+                                        flat_menu(ui,RichText::new(permission).size(11.5).color(MUTED),|ui|{
+                                            ui.label(if permission=="Full Access"{"Codex 可执行命令与修改文件，无逐次确认。"}else{"按 Codex 沙箱和审批策略确认。"});
+                                            if ui.add_enabled(!self.any_busy(),quiet_button("权限设置…")).clicked(){self.settings_request=true;ui.close_menu();}
+                                        }).response.on_hover_text("原生 Codex 权限；在设置中修改");
+                                    });
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                                    let can_send=!self.input.trim().is_empty()||!self.references.is_empty();
+                                    send=chat_icon(ui,Icon::Send,can_send,if busy{"追加消息（Enter）"}else{"发送（Enter）"}).clicked();
+                                    if busy&&chat_icon(ui,Icon::Stop,true,"停止当前会话生成").clicked(){self.cancel_run();}
                                 });
                             });
-                            if send || send_key {
-                                self.send(ctx);
-                            }
+                            if send||send_key{self.send(ctx);}
                         });
+                    // Status belongs below the composer border, independent of
+                    // the keyboard input and session actions.
+                    let unknown=NativeMetrics::default();
+                    let observed=if self.metrics.matches(self.log.native_thread.as_deref()){&self.metrics}else{&unknown};
+                    let (first,elapsed)=self.run_diagnostics.compact_timing();
+                    let timing=format!("{first} · {elapsed}");
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(),20.),Layout::left_to_right(Align::Center),|ui|{
+                        let timing_width=ui.painter().layout_no_wrap(timing.clone(),egui::FontId::proportional(10.5),MUTED).size().x;
+                        let status_width=(ui.available_width()-timing_width-10.).max(80.);
+                        ui.allocate_ui_with_layout(Vec2::new(status_width,16.),Layout::left_to_right(Align::Center),|ui|{
+                            native_metrics_row(ui,observed,self.codex_connected());
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                            ui.add(egui::Label::new(RichText::new(timing).size(10.5).color(MUTED)).truncate())
+                                .on_hover_text("观测到的 Codex 首文本和本轮总耗时，包含工具与调度时间。");
+                        });
+                    });
+                    if self.busy(){ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));}
                 });
             });
     }
@@ -663,11 +657,8 @@ mod tests {
         let ctx = Context::default();
         crate::theme::configure(&ctx);
         let unknown = collected_text(&ctx, &NativeMetrics::default(), false, 275.0).join(" ");
-        assert!(unknown.contains("Codex 未连接"));
-        assert!(unknown.contains("推理 —"));
-        assert!(unknown.contains("Token —"));
+        assert!(unknown.contains("未连接"));
         assert!(unknown.contains("上下文 —"));
-        assert!(unknown.contains("Skill 未报告"));
 
         let mut metrics = NativeMetrics::default();
         assert!(metrics.apply(
@@ -685,10 +676,7 @@ mod tests {
             "tokenUsage":{"total":{"totalTokens":54000},"last":{"totalTokens":32000},"modelContextWindow":128000}
         })).unwrap(), Some("thread")));
         let reported = collected_text(&ctx, &metrics, true, 520.0).join(" ");
-        assert!(reported.contains("Codex 已连接"));
-        assert!(reported.contains("推理 高"));
-        assert!(reported.contains("Token 54.0k"));
+        assert!(reported.contains("已连接"));
         assert!(reported.contains("上下文 25%"));
-        assert!(reported.contains("Skill 未报告"));
     }
 }

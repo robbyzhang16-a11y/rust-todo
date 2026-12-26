@@ -40,6 +40,9 @@ pub struct RightWorkspace {
     error: String,
     detected: String,
     expanded: bool,
+    resize_request: Option<bool>,
+    last_width: f32,
+    normal_width: Option<f32>,
     ai_extensions: bool,
     recovery_written: bool,
     pub(crate) backup: crate::backup::BackupUi,
@@ -128,6 +131,27 @@ impl RightWorkspace {
     }
     pub fn stop_for_update(&mut self) {
         self.terminal.stop_for_update();
+    }
+    pub(crate) fn footer_status(&self, chat: &ChatPanel) -> (String, bool) {
+        match self.tab {
+            RightTab::Ai => chat.footer_status(),
+            RightTab::Bash => (
+                format!(
+                    "Bash · {}",
+                    if self.terminal.is_connected() {
+                        "已连接"
+                    } else {
+                        "未连接"
+                    }
+                ),
+                false,
+            ),
+        }
+    }
+    pub(crate) fn restore_width(&mut self) {
+        if self.expanded || self.resize_request == Some(true) {
+            self.resize_request = Some(false);
+        }
     }
     pub fn is_expanded(&self) -> bool {
         self.expanded

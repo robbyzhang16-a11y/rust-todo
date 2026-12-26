@@ -18,17 +18,17 @@ impl ProjectPanel {
         let total = ui.available_size();
         let width = total.x;
         let height = total.y;
-        if width >= 400. {
-            let max = (width - 230.).min(320.).max(140.);
+        if width >= 470. {
+            let max = (width - 270.).min(440.).max(166.);
             egui::SidePanel::left("project-inner-tree")
-                .default_width(195_f32.min(max))
-                .min_width(132.)
+                .default_width((width * 0.22).clamp(190., 255.).min(max))
+                .min_width(166.)
                 .max_width(max)
                 .resizable(true)
                 .frame(
                     Frame::new()
                         .fill(BG)
-                        .inner_margin(egui::Margin::symmetric(8, 9)),
+                        .inner_margin(egui::Margin::symmetric(10, 9)),
                 )
                 .show_separator_line(true)
                 .show_inside(ui, |ui| {
@@ -36,10 +36,10 @@ impl ProjectPanel {
                 });
             Frame::new()
                 .fill(Color32::WHITE)
-                .inner_margin(egui::Margin::symmetric(13, 9))
+                .inner_margin(egui::Margin::symmetric(18, 12))
                 .show(ui, |ui| {
                     let t = self.selected(Area::Projects);
-                    self.details_ui(ui, t, height);
+                    self.details_ui(ui, t, ui.available_height());
                 });
         } else {
             Frame::new()

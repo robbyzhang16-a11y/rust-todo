@@ -14,7 +14,11 @@ impl NoteWorkspace {
             .frame(
                 Frame::new()
                     .fill(Color32::WHITE)
-                    .inner_margin(egui::Margin::symmetric(28, 22)),
+                    .inner_margin(if self.db.active.is_some() {
+                        egui::Margin::ZERO
+                    } else {
+                        egui::Margin::symmetric(18, 14)
+                    }),
             )
             .show(ctx, |ui| {
                 if self.db.active.is_some() {

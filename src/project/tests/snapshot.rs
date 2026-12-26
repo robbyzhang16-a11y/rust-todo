@@ -101,6 +101,7 @@ fn optional_project_snapshot() {
     );
     app.project = project;
     app.chat = chat;
+    app.chat.visible = false;
     let size = Vec2::new(1450., 820.);
     let mut updates = vec![];
     let mut final_meshes = vec![];
@@ -114,6 +115,7 @@ fn optional_project_snapshot() {
             .unwrap()
             .native_pixels_per_point = Some(1.5);
         let output = ctx.run(raw, |ctx| {
+            app.status_bar(ctx, chrono::Local::now());
             app.navigation(ctx);
             app.right.show(ctx, &mut app.chat);
             egui::CentralPanel::default()

@@ -387,6 +387,41 @@ impl RunDiagnostics {
     pub(in crate::chat) fn finish(&mut self, error: Option<&str>) {
         self.apply(RunDiagnosticEvent::finished(error));
     }
+    /// A compact, observed time display. No inferred model-server duration.
+    pub(in crate::chat) fn compact_timing(&self) -> (String, String) {
+        let elapsed = self.submitted.and_then(|s| {
+            self.ended
+                .unwrap_or_else(Instant::now)
+                .checked_duration_since(s)
+        });
+        (
+            format!(
+                "首响 {}",
+                self.first_text
+                    .map(format_duration)
+                    .unwrap_or_else(|| "—".into())
+            ),
+            format!(
+                "{} {}",
+                if self.ended.is_some() {
+                    "总耗时"
+                } else {
+                    "耗时"
+                },
+                elapsed.map(format_duration).unwrap_or_else(|| "—".into())
+            ),
+        )
+    }
+    /// Only durations from this diagnostic turn, keyed by exact native call id.
+    pub(in crate::chat) fn call_duration(&self, id: &str) -> Option<String> {
+        let call = self.calls.get(*self.ids.get(id)?)?;
+        let duration = if call.ended {
+            call.duration?
+        } else {
+            Instant::now().checked_duration_since(call.start?)?
+        };
+        Some(format_duration(duration))
+    }
     pub(in crate::chat) fn report(&self) -> String {
         self.report_at(Instant::now())
     }
@@ -567,6 +602,17 @@ mod tests {
         assert_eq!(d.calls.len(), 2);
         assert_eq!(d.calls[0].duration, Some(Duration::from_millis(700)));
         assert_eq!(d.calls[1].duration, Some(Duration::from_millis(12)));
+        assert_eq!(d.call_duration("one").as_deref(), Some("700 ms"));
+        assert_eq!(d.call_duration("two").as_deref(), Some("12 ms"));
+        assert!(d.call_duration("unknown").is_none());
+        assert_eq!(
+            d.compact_timing(),
+            ("首响 1.00 s".into(), "总耗时 1.30 s".into())
+        );
+        assert_eq!(
+            RunDiagnostics::default().compact_timing(),
+            ("首响 —".into(), "耗时 —".into())
+        );
         let text = d.report_at(base + Duration::from_secs(2));
         assert!(text.contains("首次文本：1.00 s"));
         assert!(text.contains("dbx / list · 700 ms · 已完成 · 事件观察"));

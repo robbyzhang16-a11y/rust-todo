@@ -138,14 +138,13 @@ fn session_history_selector_switches_visible_conversation() {
         }
     };
     frame(&mut panel, vec![]);
-    let out = frame(&mut panel, vec![]);
-    // The first matching label is the toolbar title, before the message history.
-    let combo = out
-        .shapes
-        .iter()
-        .filter_map(|s| label(&s.shape, "第二会话"))
-        .min_by(|a, b| a.y.total_cmp(&b.y))
-        .unwrap();
+    frame(&mut panel, vec![]);
+    // Click the actual native history dropdown's painted chevron hit rect.
+    // The prior conversation is not an open tab and must come from history.
+    let combo = ctx
+        .data(|d| d.get_temp::<Rect>(egui::Id::new("history-dropdown-test-rect")))
+        .expect("history dropdown hit area")
+        .center();
     click(&mut panel, combo);
     let out = frame(&mut panel, vec![]);
     let archived = out
@@ -937,7 +936,6 @@ fn approved_layout_renders_right_aligned_bubbles_and_expandable_tool_cards() {
 fn optional_chat_snapshot() {
     use crate::{
         app::{test_app, Module},
-        notes::NoteWorkspace,
         theme::configure,
         todo::Database,
     };
@@ -948,67 +946,78 @@ fn optional_chat_snapshot() {
     let sandbox = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     configure(&ctx);
-    let mut notes = NoteWorkspace::empty(sandbox.path().join("notes.json"));
-    let body="联调目标\n确认接口协议及请求参数，完成端到端测试。\n\n接口清单\nGET /api/v1/messages  拉取消息\nGET /health  健康检查\nPOST /api/v1/tasks  创建任务\n\n待确认事项\n检查鉴权失败和空队列处理。\n记录结果并同步给相关人员。";
-    let id = notes
-        .agent_write(None, Some("接口联调记录".into()), Some(body.into()))
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
     let mut chat = ChatPanel::load(sandbox.path().to_path_buf());
-    chat.settings.model = "gpt-5.2".into();
+    let mut tabs = vec![];
+    for title in ["项目巡检", "接口文档整理"] {
+        tabs.push(chat.active_id);
+        chat.log.lines.push(ChatLine {
+            role: "user".into(),
+            text: title.into(),
+            references: vec![],
+            trace: None,
+        });
+        chat.new_session();
+    }
+    tabs.insert(0, chat.active_id);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("chat-open-session-tabs"), tabs));
+    chat.settings.full_access = true;
     chat.log.lines.push(ChatLine {
         role: "user".into(),
-        text: "整理一下这篇笔记里的接口。".into(),
+        text: "查询一下测试环境今天的赠送接口调用，并汇总结果。".into(),
         references: vec![],
         trace: None,
     });
-    chat.record_tool_start(
-        "read1".into(),
-        "read_note".into(),
-        format!("{{\"id\":{id}}}"),
-    );
-    chat.record_tool_finish(
-        "read1".into(),
-        "read_note".into(),
-        json!({"id":id,"title":"接口联调记录","body":body}).to_string(),
-        false,
-    );
-    chat.log.lines.push(ChatLine{role:"assistant".into(),text:"笔记中记录了 3 个接口，整理如下：\n\n| 方法 | 路径 | 用途 |\n|---|---|---|\n| GET | /messages | 拉取消息 |\n| GET | /health | 健康检查 |\n| POST | /tasks | 创建任务 |\n\n建议先确认鉴权失败和空队列的处理。".into(),references:vec![],trace:None});
+    for (call, server, tool, subject) in [
+        ("read1", "sls", "query", "查询接口日志"),
+        ("read2", "dbx", "summary", "读取结果并汇总"),
+    ] {
+        let name = format!("MCP {server} / {tool}");
+        chat.record_tool_start(
+            call.into(),
+            name.clone(),
+            json!({"query":subject}).to_string(),
+        );
+        chat.record_tool_finish(call.into(), name, json!({"status":"ok"}).to_string(), false);
+    }
     chat.log.lines.push(ChatLine {
-        role: "user".into(),
-        text: "把联调工作加到 Todo。".into(),
+        role: "assistant".into(),
+        text: r#"## 今日接口调用情况
+
+测试环境共发现 3 次请求，全部返回成功。以下为示例汇总：
+
+| 时间 | 接口 | HTTP 状态 | 业务结果 | 耗时 |
+|---|---|---|---|---|
+| 09:30:12 | freePlanApply | 200 | 成功 | 523 ms |
+| 11:18:06 | freePlanApply | 200 | 成功 | 614 ms |
+| 14:52:31 | freePlanApply | 200 | 成功 | 487 ms |
+
+### 响应示例
+
+```json
+{
+  "resultCode": 60000,
+  "message": "success"
+}
+```
+
+### 结论
+
+- 接口成功率 100%。
+- 暂未发现签名或参数校验失败。
+- 建议保留日志作为联调记录。"#
+            .into(),
         references: vec![],
         trace: None,
     });
-    chat.record_tool_start(
-        "create1".into(),
-        "create_task".into(),
-        json!({"title":"接口联调"}).to_string(),
-    );
-    chat.record_tool_finish(
-        "create1".into(),
-        "create_task".into(),
-        json!({"id":1,"title":"接口联调","status":"待办","saved":true}).to_string(),
-        false,
-    );
-    chat.log.lines.push(ChatLine{role:"assistant".into(),text:"已创建「接口联调」任务。\n\n接口测试命令：\n\n```bash\ncurl -sS https://example.com/health \\\n  -H 'Content-Type: application/json'\n```".into(),references:vec![],trace:None});
-    chat.references
-        .push(ChatReference::Note(crate::notes::NoteExcerpt {
-            id,
-            title: "接口联调记录".into(),
-            start_line: 5,
-            end_line: 7,
-            text: "GET /api/v1/messages\nGET /health\nPOST /api/v1/tasks".into(),
-        }));
     let mut app = test_app(
-        Module::Note,
+        Module::Todo,
         sandbox.path().to_path_buf(),
         Database::default(),
     );
-    app.notes = notes;
     app.chat = chat;
-    let size = Vec2::new(1440., 860.);
+    app.chat.visible = true;
+    app.nav_compact = true;
+    let size = Vec2::new(1600., 940.);
     let mut updates = vec![];
     let mut final_meshes = vec![];
     for i in 0..4 {
@@ -1021,9 +1030,23 @@ fn optional_chat_snapshot() {
             .unwrap()
             .native_pixels_per_point = Some(1.5);
         let output = ctx.run(raw, |ctx| {
+            app.status_bar(ctx, chrono::Local::now());
             app.navigation(ctx);
+            if i == 0 {
+                let available = ctx.available_rect();
+                let rect = Rect::from_min_max(
+                    egui::pos2(available.left() + 6., available.top()),
+                    available.max,
+                );
+                ctx.data_mut(|d| {
+                    d.insert_persisted(
+                        egui::Id::new("right-workspace"),
+                        egui::containers::panel::PanelState { rect },
+                    )
+                });
+            }
             app.right.show(ctx, &mut app.chat);
-            app.notes.show(ctx);
+            egui::CentralPanel::default().show(ctx, |_| {});
         });
         for (n, (id, delta)) in output.textures_delta.set.into_iter().enumerate() {
             let size = delta.image.size();
@@ -1047,7 +1070,7 @@ fn optional_chat_snapshot() {
     fs::write(
         dir.join("scene-chat.json"),
         serde_json::to_vec(
-            &json!({"updates":updates,"meshes":final_meshes,"width":1440,"height":860}),
+            &json!({"updates":updates,"meshes":final_meshes,"width":1600,"height":940}),
         )
         .unwrap(),
     )

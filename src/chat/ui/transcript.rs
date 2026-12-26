@@ -108,7 +108,7 @@ impl ChatPanel {
             .max_height(ui.available_height().max(0.))
             .show(ui, |ui| {
                 chat_column(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.;
+                    ui.spacing_mut().item_spacing.y = 5.;
                     if self.log.lines.is_empty() {
                         ui.add_space(18.);
                         ui.label(
@@ -217,6 +217,7 @@ impl ChatPanel {
                                     index,
                                     group,
                                     &mut self.expanded_tools,
+                                    &self.run_diagnostics,
                                 );
                             });
                             index = group_end;
@@ -224,7 +225,14 @@ impl ChatPanel {
                             measured_row(ui, &mut measurements, index, false, |ui| {
                                 ui.add_space(7.);
                                 ui.push_id(("chat-md", index), |ui| {
-                                    render_message(ui, &mut self.md_cache, &line.text, false)
+                                    render_message(ui, &mut self.md_cache, &line.text, false);
+                                    if ui
+                                        .add(quiet_button("复制"))
+                                        .on_hover_text("复制完整 Markdown 回复")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(line.text.clone());
+                                    }
                                 });
                                 for card in &cards {
                                     if task_card(ui, card).clicked() {
@@ -269,6 +277,7 @@ fn render_activity(
     first: usize,
     lines: &[ChatLine],
     expanded_tools: &mut std::collections::HashSet<usize>,
+    diagnostics: &crate::chat::run_diagnostics::RunDiagnostics,
 ) {
     let group_key = ui.make_persistent_id(("activity-group", session, first));
     let running_command = lines.iter().any(|l| {
@@ -277,7 +286,7 @@ fn render_activity(
             .is_some_and(|t| t.name == "Codex · Bash" && t.state == "running")
     });
     let mut show = true;
-    if lines.len() > 1 {
+    if lines.len() > 4 {
         show = ui
             .data(|d| d.get_temp::<bool>(group_key))
             .unwrap_or(running_command);
@@ -297,11 +306,12 @@ fn render_activity(
             let command_key = ui.make_persistent_id(("live-command-expanded", session, index));
             let mut expanded = if command {
                 ui.data(|d| d.get_temp::<bool>(command_key))
-                    .unwrap_or(running || expanded_tools.contains(&index))
+                    .unwrap_or(expanded_tools.contains(&index))
             } else {
                 expanded_tools.contains(&index)
             };
-            if tool_row(ui, trace, expanded, true).clicked() {
+            let duration = diagnostics.call_duration(&trace.call_id);
+            if tool_row(ui, trace, expanded, true, duration.as_deref()).clicked() {
                 expanded = !expanded;
                 if command {
                     ui.data_mut(|d| d.insert_temp(command_key, expanded));
@@ -321,7 +331,7 @@ fn render_activity(
             }
         } else {
             let legacy = legacy_tool_trace(&line.text);
-            tool_row(ui, &legacy, false, false);
+            tool_row(ui, &legacy, false, false, None);
         }
     }
 }
@@ -507,13 +517,14 @@ mod tests {
             .result = "working".into();
         let ctx = Context::default();
         crate::theme::configure(&ctx);
-        let frame = |panel: &mut ChatPanel| {
+        let frame = |panel: &mut ChatPanel, events: Vec<egui::Event>| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
                         egui::vec2(1360., 860.),
                     )),
+                    events,
                     ..Default::default()
                 },
                 |ctx| panel.show(ctx),
@@ -526,8 +537,41 @@ mod tests {
                 _ => false,
             }
         }
-        let _ = frame(&mut panel);
-        let out = frame(&mut panel);
+        let _ = frame(&mut panel, vec![]);
+        let out = frame(&mut panel, vec![]);
+        fn position(s: &egui::Shape) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text().contains("Codex · Bash") => {
+                    Some(t.pos + t.galley.rect.size() * 0.5)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(position),
+                _ => None,
+            }
+        }
+        assert!(!out
+            .shapes
+            .iter()
+            .any(|s| contains(&s.shape, "实时命令输出")));
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| position(&s.shape))
+            .expect("running command row");
+        for pressed in [true, false] {
+            frame(
+                &mut panel,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let out = frame(&mut panel, vec![]);
         assert!(out
             .shapes
             .iter()
@@ -542,7 +586,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .result = format!("{}\nnew output", "🙂".repeat(5000));
-        let out = frame(&mut panel);
+        let out = frame(&mut panel, vec![]);
         assert!(
             out.shapes.iter().any(|s| contains(&s.shape, "new output")),
             "live output must render its latest tail"
@@ -556,6 +600,11 @@ mod tests {
         panel.record_tool_finish("test-a".into(), "read_note".into(), "ok".into(), false);
         panel.record_tool_start("test-b".into(), "list_tasks".into(), "{}".into());
         panel.record_tool_finish("test-b".into(), "list_tasks".into(), "failed".into(), true);
+        for i in 0..3 {
+            let id = format!("group-extra-{i}");
+            panel.record_tool_start(id.clone(), "read_note".into(), "{}".into());
+            panel.record_tool_finish(id, "read_note".into(), "ok".into(), false);
+        }
         let ctx = Context::default();
         crate::theme::configure(&ctx);
         let frame = |panel: &mut ChatPanel, events: Vec<egui::Event>| {
@@ -587,7 +636,7 @@ mod tests {
                 .iter()
                 .find_map(|s| text_position(&s.shape, needle))
         };
-        let pos = find(&out, "执行了 2 个工具").expect("group summary");
+        let pos = find(&out, "执行了 5 个工具").expect("group summary");
         assert!(
             find(&out, "1 项失败").is_some(),
             "failures must remain visible in collapsed activity"

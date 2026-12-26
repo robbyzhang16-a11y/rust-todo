@@ -182,6 +182,14 @@ fn project_tree_click_ctrl_q_and_inheritance_override_ui() {
     assert!(e.text.contains("Redis 地址"));
     assert_eq!(e.path, "短信平台 / 测试环境");
     let out = frame(&mut panel, vec![], &mut attached, none);
+    let row = label(&out, "Redis 地址");
+    frame(
+        &mut panel,
+        vec![egui::Event::PointerMoved(row)],
+        &mut attached,
+        none,
+    );
+    let out = frame(&mut panel, vec![], &mut attached, none);
     let over = label(&out, "覆盖");
     for pressed in [true, false] {
         frame(
@@ -664,4 +672,224 @@ fn subtree_text_respects_inheritance_and_global_reference_scope() {
         "[公共配置]\nendpoint = localhost\nunreferenced = hidden\n"
     );
     assert!(subtree_text(&db, Target::project(leaf + 1), false).is_err());
+}
+
+#[test]
+fn project_property_drag_and_compact_copy_keep_same_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    let original = "long-multi-line-value-".repeat(30) + "\nlast";
+    let id = panel
+        .agent_write(
+            None,
+            None,
+            Some("拖动测试".into()),
+            Some(props(&[("long-key", &original)])),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let frame = |panel: &mut ProjectPanel, width: f32, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, 700.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.show(ui);
+                });
+            },
+        )
+    };
+    let pointer = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut panel, 1200., vec![]);
+    let out = frame(&mut panel, 1200., vec![]);
+    let value_header = label(&out, "值");
+    let first = egui::pos2(value_header.x - 16., value_header.y);
+    let start = panel.property_columns;
+    frame(&mut panel, 1200., vec![egui::Event::PointerMoved(first)]);
+    frame(&mut panel, 1200., vec![pointer(first, true)]);
+    let moved = first + Vec2::new(50., 0.);
+    frame(&mut panel, 1200., vec![egui::Event::PointerMoved(moved)]);
+    frame(&mut panel, 1200., vec![pointer(moved, false)]);
+    assert!(
+        panel.property_columns[0] > start[0] + 0.02,
+        "{:?}",
+        panel.property_columns
+    );
+    // Second boundary also respects value/source minimums.
+    let out = frame(&mut panel, 1200., vec![]);
+    let source_header = label(&out, "来源");
+    let second = egui::pos2(source_header.x - 22., source_header.y);
+    let start = panel.property_columns;
+    frame(&mut panel, 1200., vec![egui::Event::PointerMoved(second)]);
+    frame(&mut panel, 1200., vec![pointer(second, true)]);
+    let moved = second - Vec2::new(50., 0.);
+    frame(&mut panel, 1200., vec![egui::Event::PointerMoved(moved)]);
+    frame(&mut panel, 1200., vec![pointer(moved, false)]);
+    assert!(
+        panel.property_columns[1] < start[1] - 0.02,
+        "{:?}",
+        panel.property_columns
+    );
+    // Narrow fallback keeps the same data and exposes the copy action.
+    frame(&mut panel, 320., vec![]);
+    let out = frame(&mut panel, 320., vec![]);
+    let row = label(&out, "long-key");
+    frame(&mut panel, 320., vec![egui::Event::PointerMoved(row)]);
+    let out = frame(&mut panel, 320., vec![]);
+    let copy = label(&out, "复制");
+    frame(&mut panel, 320., vec![egui::Event::PointerMoved(copy)]);
+    frame(&mut panel, 320., vec![pointer(copy, true)]);
+    let out = frame(&mut panel, 320., vec![pointer(copy, false)]);
+    assert!(out
+        .platform_output
+        .commands
+        .iter()
+        .any(|c| matches!(c,egui::OutputCommand::CopyText(text) if text==&original)));
+    assert_eq!(
+        key(&panel.db, Target::project(id), "long-key").value,
+        original
+    );
+}
+
+#[test]
+fn project_property_click_select_then_enter_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    panel
+        .agent_write(
+            None,
+            None,
+            Some("编辑测试".into()),
+            Some(props(&[("edit-key", "edit-value")])),
+        )
+        .unwrap();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let frame = |panel: &mut ProjectPanel, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1000., 680.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.show(ui);
+                });
+            },
+        )
+    };
+    frame(&mut panel, vec![]);
+    let out = frame(&mut panel, vec![]);
+    let row = label(&out, "edit-key");
+    for pressed in [true, false] {
+        frame(
+            &mut panel,
+            vec![
+                egui::Event::PointerMoved(row),
+                egui::Event::PointerButton {
+                    pos: row,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(panel.selected_property.is_some());
+    assert!(panel.draft.is_none());
+    frame(
+        &mut panel,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(panel.draft.as_ref().unwrap().key, "edit-key");
+}
+
+#[test]
+fn project_tree_resize_stays_draggable_and_reflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut panel = ProjectPanel::load(dir.path().to_path_buf());
+    panel
+        .agent_write(
+            None,
+            None,
+            Some("项目树拖动".into()),
+            Some(props(&[("key", "value")])),
+        )
+        .unwrap();
+    let ctx = Context::default();
+    crate::theme::configure(&ctx);
+    let frame = |panel: &mut ProjectPanel, width: f32, events: Vec<egui::Event>| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, 700.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.show(ui);
+                });
+            },
+        )
+    };
+    let pointer = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut panel, 1100., vec![]);
+    frame(&mut panel, 1100., vec![]);
+    let state = || {
+        egui::containers::panel::PanelState::load(&ctx, egui::Id::new("project-inner-tree"))
+            .unwrap()
+            .rect
+    };
+    let before = state();
+    let edge = egui::pos2(before.right(), before.center().y);
+    frame(
+        &mut panel,
+        1100.,
+        vec![egui::Event::PointerMoved(edge), pointer(edge, true)],
+    );
+    let moved = edge + Vec2::new(60., 0.);
+    frame(&mut panel, 1100., vec![egui::Event::PointerMoved(moved)]);
+    frame(&mut panel, 1100., vec![egui::Event::PointerMoved(moved)]);
+    frame(&mut panel, 1100., vec![pointer(moved, false)]);
+    assert!(
+        state().width() > before.width() + 30.,
+        "{:?} -> {:?}",
+        before,
+        state()
+    );
+    frame(&mut panel, 300., vec![]);
+    let out = frame(&mut panel, 300., vec![]);
+    assert!(out.shapes.iter().any(|s| find(&s.shape, "key").is_some()));
 }
