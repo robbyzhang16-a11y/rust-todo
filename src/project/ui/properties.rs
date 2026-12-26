@@ -602,7 +602,9 @@ fn property_table(
                                 FontId::proportional(11.),
                             );
                         }
-                        if over || is_selected || focused {
+                        // Compact rows have a dedicated action strip. Keep it visible
+                        // independent of hover timing and platform font metrics.
+                        if compact || over || is_selected || focused {
                             for (rect, label, color) in [
                                 (copy_rect, "复制", MUTED),
                                 (

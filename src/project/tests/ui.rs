@@ -747,9 +747,9 @@ fn project_property_drag_and_compact_copy_keep_same_data() {
     // Narrow fallback keeps the same data and exposes the copy action.
     frame(&mut panel, 320., vec![]);
     let out = frame(&mut panel, 320., vec![]);
-    let row = label(&out, "long-key");
-    frame(&mut panel, 320., vec![egui::Event::PointerMoved(row)]);
-    let out = frame(&mut panel, 320., vec![]);
+    let _ = label(&out, "long-key");
+    // The compact action strip is visible even without hover. Exercise
+    // the real copy button rather than relying on tooltip timing.
     let copy = label(&out, "复制");
     frame(&mut panel, 320., vec![egui::Event::PointerMoved(copy)]);
     frame(&mut panel, 320., vec![pointer(copy, true)]);
