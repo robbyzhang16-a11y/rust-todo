@@ -4,9 +4,35 @@ use super::{
     input::{chat_input, recall_input},
     widgets::{chat_icon, paint_note_icon, reference_label, reference_tooltip, Icon},
 };
-use crate::chat::{history::ChatReference, ChatPanel};
+use crate::chat::{history::ChatReference, metrics::NativeMetrics, ChatPanel};
 use crate::theme::{action_button, heading, BG, BLUE, LINE, MUTED, RED, SELECT_ROW, TEXT};
 use eframe::egui::{self, Align, Color32, Context, Frame, Layout, RichText, Sense, Stroke, Vec2};
+
+/// Keep diagnostics small and wrap naturally with the resizable Chat column.
+/// Exact native counts and the meaning of Skill evidence live in tooltips.
+fn native_metrics_row(ui: &mut egui::Ui, metrics: &NativeMetrics, connected: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+        let (connection, color) = if connected {
+            ("Codex 已连接", BLUE)
+        } else {
+            ("Codex 未连接", MUTED)
+        };
+        ui.label(RichText::new(connection).size(10.5).color(color))
+            .on_hover_text(
+                "Codex 后台连接状态。首次发送时启动，后续复用；断开后下一次显式发送才会重连。",
+            );
+        for (label, tooltip) in [
+            (metrics.effort_label(), metrics.effort_tooltip()),
+            (metrics.token_label(), metrics.token_tooltip()),
+            (metrics.context_label(), metrics.context_tooltip()),
+            (metrics.skill_label(), metrics.skill_tooltip()),
+        ] {
+            ui.label(RichText::new(label).size(10.5).color(MUTED))
+                .on_hover_text(tooltip);
+        }
+    });
+}
 
 impl ChatPanel {
     pub(super) fn show_composer(&mut self, ui: &mut egui::Ui, ctx: &Context) {
@@ -91,6 +117,18 @@ impl ChatPanel {
                                 .inner;
                             ui.add_space(2.);
                             ui.separator();
+                            // Scope native metrics to the selected session.
+                            // A persistent server may still be connected while
+                            // the user is viewing another thread's history.
+                            let unknown = NativeMetrics::default();
+                            let observed =
+                                if self.metrics.matches(self.log.native_thread.as_deref()) {
+                                    &self.metrics
+                                } else {
+                                    &unknown
+                                };
+                            native_metrics_row(ui, observed, self.codex_connected());
+                            let native_model = observed.model.clone();
                             let mut send = false;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.;
@@ -101,14 +139,24 @@ impl ChatPanel {
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         ui.set_width(width);
-                                        let model = if !self.log.model.is_empty()
-                                            && self.log.native_thread.is_some()
-                                        {
-                                            &self.log.model
-                                        } else if self.settings.model.trim().is_empty() {
-                                            "Codex · 默认模型"
+                                        let native = native_model.as_deref();
+                                        let recorded_model = (!self.log.model.is_empty()
+                                            && self.log.native_thread.is_some())
+                                        .then_some(self.log.model.as_str());
+                                        let model =
+                                            native.or(recorded_model).unwrap_or_else(|| {
+                                                if self.settings.model.trim().is_empty() {
+                                                    "Codex · 默认模型"
+                                                } else {
+                                                    &self.settings.model
+                                                }
+                                            });
+                                        let model_source = if native.is_some() {
+                                            "Codex 原生报告模型"
+                                        } else if recorded_model.is_some() {
+                                            "会话上次记录模型"
                                         } else {
-                                            &self.settings.model
+                                            "应用配置（等待 Codex 报告）"
                                         };
                                         let permission = if self.settings.full_access {
                                             "Full Access"
@@ -137,7 +185,9 @@ impl ChatPanel {
                                                 .truncate()
                                                 .sense(Sense::click()),
                                             )
-                                            .on_hover_text(format!("{model} · 统一设置"));
+                                            .on_hover_text(format!(
+                                                "{model} · {model_source} · 统一设置"
+                                            ));
                                         if label.clicked() && !busy {
                                             self.settings_request = true;
                                         }
@@ -319,5 +369,79 @@ impl ChatPanel {
             self.references.remove(index);
         }
         ui.add_space(3.);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::metrics::MetricUpdate;
+    use serde_json::json;
+
+    fn collected_text(
+        ctx: &Context,
+        metrics: &NativeMetrics,
+        connected: bool,
+        width: f32,
+    ) -> Vec<String> {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, 200.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| native_metrics_row(ui, metrics, connected));
+            },
+        );
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        for shape in &output.shapes {
+            collect(&shape.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn native_metrics_row_renders_reported_values_without_guessing_missing_values() {
+        let ctx = Context::default();
+        crate::theme::configure(&ctx);
+        let unknown = collected_text(&ctx, &NativeMetrics::default(), false, 275.0).join(" ");
+        assert!(unknown.contains("Codex 未连接"));
+        assert!(unknown.contains("推理 —"));
+        assert!(unknown.contains("Token —"));
+        assert!(unknown.contains("上下文 —"));
+        assert!(unknown.contains("Skill 未报告"));
+
+        let mut metrics = NativeMetrics::default();
+        assert!(metrics.apply(
+            MetricUpdate::from_thread_response(&json!({
+                "thread":{"id":"thread"},
+                "model":"codex-model",
+                "reasoningEffort":"high"
+            }))
+            .unwrap(),
+            Some("thread")
+        ));
+        assert!(metrics.apply(MetricUpdate::from_notification("thread/tokenUsage/updated", &json!({
+            "threadId":"thread",
+            "turnId":"turn",
+            "tokenUsage":{"total":{"totalTokens":54000},"last":{"totalTokens":32000},"modelContextWindow":128000}
+        })).unwrap(), Some("thread")));
+        let reported = collected_text(&ctx, &metrics, true, 520.0).join(" ");
+        assert!(reported.contains("Codex 已连接"));
+        assert!(reported.contains("推理 高"));
+        assert!(reported.contains("Token 54.0k"));
+        assert!(reported.contains("上下文 25%"));
+        assert!(reported.contains("Skill 未报告"));
     }
 }

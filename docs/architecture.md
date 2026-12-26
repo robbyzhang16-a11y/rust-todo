@@ -63,3 +63,10 @@
 Rust Todo 不包含 AgentAI 或模型 SDK，也不管理 MCP/Skill。每个运行回合由本机 Codex app-server 执行，客户端发出 initialize、thread/start 或 thread/resume（修订使用 thread/fork）、turn/start、turn/steer、turn/interrupt；读取 item/agentMessage/delta、item/started/completed、turn/completed 等原生事件。动态业务工具仅通过应用现有服务读写数据，应用不会自行驱动模型迭代。
 
 IPC 代理独立于 GUI 进程，使用随机认证令牌、仅本机 TCP、有界 JSON 行、Windows Job Object 和隐藏启动。Native thread ID 在发送提示词前持久化，失败不重放操作。
+
+
+## v1.7.1 常驻连接与独立会话存储
+
+- chat/agent/codex/service.rs：惰性启动的常驻服务线程，独立 CLI 进程、连接复用、设置变更时重启、空闲事件排空、故障清理。只在 native turn/start 尚未发送时允许重连；实际模型迭代仍全部由 Codex 执行。
+- chat/history.rs：v2 索引与不可变代次会话文件，先原子写正文、再提交索引，提交成功后清理被取代文件。首次迁移保留 v1 原文件，后续启动仅读取索引。异步打开单个历史会话，旧协议数据只判断是否存在，不再构造旧 AgentAI 消息。
+- chat/metrics.rs：解析原生线程元数据和通知，按 thread/turn 隔离，Token 与上下文使用原生报告值，区分 Skill 引用、已观察读取及未报告；不参与 Agent 决策。

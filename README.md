@@ -198,3 +198,11 @@ GitHub Actions 在 Windows runner 上运行 Rust 测试、构建 x64 程序、�
 - 历史缓存和草稿继续保存在 ai-chat.json；新增 codex-settings.json，旧 ai-settings.json 保留且不读取原密钥。保留天数仅清理本应用会话索引，不删除 Codex 全局历史。Codex 本身也会保存会话；外部工具与模型遵循本机配置。
 - Codex app-server 的 stdio 由单独的隐藏代理进程处理，主程序只使用认证本地 IPC，不接触子进程 Windows 管道，避免旧版的管道快速失败直接带崩 GUI。失败后不自动重放操作。
 - 初次迁移后旧历史不能作为 Codex 原生 thread 恢复；旧会话可继续查看、复制。自定义模型服务应在本机 Codex 配置中设置。
+
+
+## v1.7.1 — Codex Chat 优化
+
+- Codex app-server 首次发送时才启动，在 App 打开期间复用同一已初始化进程和同一活跃 native thread，不再每轮重启。切换会话时解除旧线程订阅并恢复目标线程；本机用户级 config.toml 或执行相关设置变化时自动重连。也可在 AI 设置点击「重连 Codex」。
+- 空闲连接断开时释放故障进程；下一次明确发送自动创建新连接并恢复 native thread。仅在尚未提交 turn/start 的准备阶段允许安全重连；发送后状态不明、停止或崩溃的工具/消息不自动重放。进程树仍由独立代理和 Windows Job Object 清理。
+- 历史迁移为 ai-chat-index.json 与 ai-chat-sessions/ 目录，索引及会话文件使用原子提交。启动默认空白，只后台读索引；历史正文按选择异步读取，未发送草稿和中断记录保留。每次保存只写活动会话与小型索引；旧 ai-chat.json 原始备份不修改，也不再反序列化旧 AgentAI 协议历史。
+- Chat 输入框下方显示 Codex 原生连接状态、实际模型、推理级别、累计 Token 和最近上下文估计，未报告显示 —。Skill 显示原生输入引用和 Codex 报告的已完成 SKILL.md 读取记录；原生协议没有实际激活通知，不能把未报告当作未使用。

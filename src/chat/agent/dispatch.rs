@@ -10,7 +10,6 @@ use crate::chat::{
 };
 use eframe::egui::Context;
 use std::{
-    panic::AssertUnwindSafe,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -18,6 +17,10 @@ use tokio::sync::oneshot;
 
 impl ChatPanel {
     pub(in crate::chat) fn send(&mut self, ctx: &Context) {
+        if self.history_selection_loading() {
+            self.message = "正在加载历史会话，输入已保留。".into();
+            return;
+        }
         self.recall.reset();
         self.editing = None;
         self.startup_send = None;
@@ -133,32 +136,43 @@ impl ChatPanel {
         self.streaming.clear();
         self.status = "正在启动 Codex…".into();
         self.message.clear();
-        let launch = std::thread::Builder::new()
-            .name("todo-codex".into())
-            .spawn(move || {
-                let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    codex::run(
-                        settings,
-                        &dir,
-                        thread,
-                        fork,
-                        prompt,
-                        bridge.clone(),
-                        stop,
-                        steer,
-                    )
-                }));
-                let error = match result {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e),
-                    Err(_) => Some("Codex 适配线程异常；操作可能已执行，请核实。".into()),
-                };
-                bridge.emit(WorkerEvent::Done(error));
-            });
-        if launch.is_err() {
-            let _ = tx.send(WorkerEvent::Done(Some("无法启动 Codex 工作线程".into())));
+        let job = codex::RunJob {
+            settings,
+            dir,
+            thread,
+            fork_before: fork,
+            prompt,
+            bridge,
+            stop,
+            steer,
+        };
+        if let Err(e) = self.submit_native(job) {
+            let _ = tx.send(WorkerEvent::Done(Some(e)));
             ctx.request_repaint();
         }
+    }
+    fn submit_native(&mut self, job: codex::RunJob) -> Result<(), String> {
+        if self.codex_service.is_none() {
+            self.codex_service = Some(codex::CodexService::spawn()?);
+        }
+        match self.codex_service.as_ref().unwrap().submit(job) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // A failed Sender means the job was never accepted. Creating
+                // a new service here cannot replay any user operation.
+                self.codex_service = Some(codex::CodexService::spawn()?);
+                self.codex_service
+                    .as_ref()
+                    .unwrap()
+                    .submit(e.0)
+                    .map_err(|_| "Codex 服务已关闭".into())
+            }
+        }
+    }
+    pub(in crate::chat) fn codex_connected(&self) -> bool {
+        self.codex_service
+            .as_ref()
+            .is_some_and(codex::CodexService::connected)
     }
     pub(in crate::chat) fn cancel_run(&mut self) {
         if let Some(cancel) = self.cancel.take() {

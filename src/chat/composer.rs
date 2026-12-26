@@ -95,7 +95,7 @@ impl ChatLog {
 }
 impl ChatPanel {
     pub(super) fn begin_edit(&mut self, index: usize) {
-        if self.busy() || self.log_error {
+        if self.busy() || self.log_error || self.history_selection_loading() {
             return;
         }
         if let Some(line) = self.log.lines.get(index).filter(|l| l.role == "user") {
@@ -106,7 +106,7 @@ impl ChatPanel {
         }
     }
     pub(super) fn regenerate(&mut self, ctx: &Context) {
-        if self.busy() || self.log_error {
+        if self.busy() || self.log_error || self.history_selection_loading() {
             return;
         }
         let Some(edit) = self.editing.as_ref() else {

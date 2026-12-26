@@ -83,7 +83,7 @@ impl Transport {
             .map_err(|e| e.to_string())?;
         write_json(&mut stream, &json!({"path":path,"cwd":cwd})).map_err(|e| e.to_string())?;
         let mut incoming = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-        let (tx, rx) = mpsc::sync_channel(64);
+        let (tx, rx) = mpsc::sync_channel(16);
         std::thread::Builder::new()
             .name("codex-ipc-reader".into())
             .spawn(move || loop {

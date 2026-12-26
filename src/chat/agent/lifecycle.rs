@@ -197,8 +197,14 @@ impl ChatPanel {
     }
     fn apply_event(&mut self, event: WorkerEvent, updating: bool) -> bool {
         match event {
+            WorkerEvent::Metrics(update) => {
+                self.metrics
+                    .apply(update, self.log.native_thread.as_deref());
+                false
+            }
             WorkerEvent::ThreadReady { id, model, ack } => {
                 self.log.native_thread = Some(id);
+                self.metrics.begin_turn(self.log.native_thread.as_deref());
                 self.log.fork_before = None;
                 self.log.model = model;
                 let saved = self.save_log();

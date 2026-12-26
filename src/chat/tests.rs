@@ -154,6 +154,15 @@ fn session_history_selector_switches_visible_conversation() {
         .find_map(|s| label(&s.shape, "第一会话 · "))
         .expect("previous session in the popup");
     click(&mut panel, archived);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while panel.history_selection_loading() {
+        panel.poll_history_selection();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "history selection timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(panel.active_id, old_id);
     assert_eq!(session_title(&panel.log), "第一会话");
 }
@@ -416,7 +425,7 @@ fn cannot_send_if_history_cannot_be_saved_keeps_composer_draft() {
         .into_owned();
     panel.input = "保留未发送内容".into();
     // Force an atomic replacement failure without contacting any model.
-    fs::create_dir(d.path().join("ai-chat.json")).unwrap();
+    fs::create_dir(d.path().join(super::history::INDEX_FILE)).unwrap();
     panel.send(&Context::default());
     assert!(!panel.busy());
     assert_eq!(panel.input, "保留未发送内容");

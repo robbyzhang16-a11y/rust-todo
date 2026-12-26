@@ -148,6 +148,7 @@ impl ToolRequest {
     }
 }
 pub(in crate::chat) enum WorkerEvent {
+    Metrics(crate::chat::metrics::MetricUpdate),
     ThreadReady {
         id: String,
         model: String,

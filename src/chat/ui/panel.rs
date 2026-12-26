@@ -34,6 +34,7 @@ impl ChatPanel {
             .show(ctx, |ui| self.show_content(ui, ctx));
     }
     pub fn show_content(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        self.poll_history_selection();
         self.history_toolbar(ui);
         ui.add_space(3.);
         self.show_composer(ui, ctx);
@@ -46,9 +47,10 @@ impl ChatPanel {
         let title = session_title(&self.log);
         let loading = self.history_loading();
         let enabled = !loading && !self.busy() && !self.log_error;
+        let selecting = self.history_selection_loading();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
-            ui.add_enabled_ui(enabled, |ui| {
+            ui.add_enabled_ui(enabled && !selecting, |ui| {
                 egui::ComboBox::from_id_salt("chat-session-list")
                     .width((ui.available_width() - 106.).clamp(76., 255.))
                     .truncate()
@@ -56,6 +58,8 @@ impl ChatPanel {
                     .selected_text(
                         RichText::new(if loading {
                             "新对话 · 历史加载中".into()
+                        } else if selecting {
+                            "正在加载所选会话…".into()
                         } else {
                             abbrev(&title, 24)
                         })
@@ -130,7 +134,7 @@ impl ChatPanel {
             });
         });
         if let Some(id) = choice {
-            self.switch_to(id);
+            self.switch_to_async(id, ui.ctx());
         }
         ui.separator();
     }
@@ -160,6 +164,20 @@ impl ChatPanel {
             );
             return false;
         }
+        ui.horizontal(|ui| {
+            ui.label(if self.codex_connected() {
+                "Codex 已连接"
+            } else {
+                "Codex 未启动"
+            });
+            if ui
+                .add(quiet_button("重连 Codex"))
+                .on_hover_text("关闭空闲的 Codex 进程；下一次发送重新读取本机配置，不会重放消息")
+                .clicked()
+            {
+                self.codex_service.take();
+            }
+        });
         let draft = self.setting_draft.as_mut().unwrap();
         ui.label("Codex CLI 路径（留空自动检测）");
         ui.add(

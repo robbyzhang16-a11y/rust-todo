@@ -4,6 +4,7 @@ mod agent;
 mod composer;
 mod config;
 mod history;
+mod metrics;
 mod startup;
 mod storage;
 #[cfg(test)]
@@ -52,6 +53,9 @@ pub struct ChatPanel {
     recall: composer::Recall,
     editing: Option<composer::EditMessage>,
     rx: Option<mpsc::Receiver<WorkerEvent>>,
+    codex_service: Option<agent::CodexService>,
+    metrics: metrics::NativeMetrics,
+    history_selection: Option<(u64, mpsc::Receiver<Result<ChatSession, String>>)>,
     cancel: Option<oneshot::Sender<()>>,
     steer_tx: Option<mpsc::Sender<String>>,
     pending: VecDeque<ToolRequest>,
@@ -148,6 +152,9 @@ impl ChatPanel {
             recall: composer::Recall::default(),
             editing: None,
             rx: None,
+            codex_service: None,
+            metrics: metrics::NativeMetrics::default(),
+            history_selection: None,
             cancel: None,
             steer_tx: None,
             pending: VecDeque::new(),
@@ -224,6 +231,7 @@ impl ChatPanel {
     }
     pub fn request_close(&mut self) -> bool {
         self.startup_send = None;
+        self.history_selection = None;
         if self.busy() {
             self.cancel_run();
             return false;
@@ -233,14 +241,20 @@ impl ChatPanel {
         {
             return false;
         }
-        self.persist_settings_recovery()
+        let saved = self.persist_settings_recovery();
+        if saved {
+            self.codex_service.take();
+        }
+        saved
     }
     /// Stop an in-progress AI run without waiting for network/tool completion,
     /// preserve text/protocol progress and unsent session drafts, then atomically
     /// save history and encrypted incomplete settings for the new process.
     pub fn prepare_update_restart(&mut self) -> bool {
         self.startup_send = None;
+        self.history_selection = None;
         self.interrupt_for_update();
+        self.codex_service.take();
         // Ensure both history and editor inputs survive, even if starting the
         // helper fails and the user continues using this process.
         let path = self.dir.join(SETTINGS_RECOVERY_FILE);

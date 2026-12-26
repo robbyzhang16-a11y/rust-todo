@@ -1,8 +1,8 @@
 //! Launch a fresh composer without blocking rendering on history I/O or parsing.
 use super::{
     history::{
-        load_sessions, merge_queued_drafts, now_seconds, ChatLog, ChatSession, LoadedHistory,
-        SessionDraft,
+        load_startup_sessions, merge_queued_drafts, now_seconds, ChatLog, ChatSession,
+        LoadedHistory, SessionDraft,
     },
     ChatPanel,
 };
@@ -53,7 +53,7 @@ impl ChatPanel {
         let _ = std::thread::Builder::new()
             .name("todo-chat-history".into())
             .spawn(move || {
-                let history = load_sessions(&dir);
+                let history = load_startup_sessions(&dir);
                 let _ = tx.send(history);
                 ctx.request_repaint();
             });
@@ -99,6 +99,7 @@ impl ChatPanel {
 
     // Called before UI work; unlike join(), try_recv never blocks input.
     pub(super) fn poll_startup(&mut self) -> bool {
+        self.poll_history_selection();
         let Some(rx) = &self.startup_history else {
             return true;
         };
@@ -199,7 +200,9 @@ impl ChatPanel {
 mod tests {
     use super::*;
     use crate::chat::{
-        history::{ChatHistory, ChatLine, ChatReference, ToolTrace, CRASH_INTERRUPTED},
+        history::{
+            load_sessions, ChatHistory, ChatLine, ChatReference, ToolTrace, CRASH_INTERRUPTED,
+        },
         storage::atomic_json,
     };
     use eframe::egui::{self, Pos2, RawInput, Rect, Vec2};
@@ -355,7 +358,7 @@ mod tests {
         assert!(!panel.save_log());
         assert_eq!(fs::read(&path).unwrap(), original);
 
-        tx.send(load_sessions(d.path())).unwrap();
+        tx.send(load_startup_sessions(d.path())).unwrap();
         panel.poll();
         assert!(panel.log.lines.is_empty());
         assert_eq!(panel.input, "新问题");
@@ -368,7 +371,11 @@ mod tests {
         assert_eq!(loaded.active.id, 2);
         assert_eq!(loaded.current.input, "新问题");
         assert_eq!(loaded.sessions[0].id, 1);
-        assert_eq!(loaded.sessions[0].log.lines[0].text, "旧对话");
+        assert_eq!(
+            crate::chat::history::session_title(&loaded.sessions[0].log),
+            "旧对话"
+        );
+        assert!(loaded.sessions[0].log.lines.is_empty());
     }
 
     #[test]
@@ -397,7 +404,7 @@ mod tests {
                 panel.dispatch_startup_send(&ctx);
                 assert!(panel.startup_send.is_none());
             }
-            tx.send(load_sessions(d.path())).unwrap();
+            tx.send(load_startup_sessions(d.path())).unwrap();
             panel.poll_startup();
             panel.dispatch_startup_send(&ctx);
             assert!(panel.startup_send.is_none());
@@ -431,7 +438,7 @@ mod tests {
                 end_line: 1,
                 text: "note".into(),
             }));
-        tx.send(load_sessions(d.path())).unwrap();
+        tx.send(load_startup_sessions(d.path())).unwrap();
         assert!(panel.poll_startup());
         assert!(panel.log_error);
         assert!(panel.prepare_update_restart());
