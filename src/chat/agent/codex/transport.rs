@@ -54,6 +54,9 @@ impl Transport {
             }
             match listener.accept() {
                 Ok((mut peer, addr)) if addr.ip().is_loopback() => {
+                    // Winsock accept inherits the listener's non-blocking mode.
+                    // Switch the connected socket to blocking before reading frames.
+                    peer.set_nonblocking(false).map_err(|e| e.to_string())?;
                     peer.set_read_timeout(Some(Duration::from_millis(500)))
                         .map_err(|e| e.to_string())?;
                     let mut actual = [0; 64];
@@ -88,7 +91,7 @@ impl Transport {
                     Ok(Some(bytes)) => serde_json::from_slice::<Value>(&bytes)
                         .map_err(|_| "Codex 返回无效 JSON".to_owned()),
                     Ok(None) => Err("Codex 连接关闭".into()),
-                    Err(_) => Err("Codex 连接中断或消息超过大小限制".into()),
+                    Err(e) => Err(format!("Codex 连接中断：{e}")),
                 };
                 let failed = value.is_err();
                 if tx.send(value).is_err() || failed {
