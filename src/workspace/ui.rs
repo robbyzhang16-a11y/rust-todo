@@ -120,7 +120,7 @@ impl RightWorkspace {
                         ui.separator();
                         if self.ai_extensions{
                             if chat.busy(){ui.label(RichText::new("当前 AI 会话使用发送时的 Codex 配置；配置变化会在下次发送生效。").color(MUTED));}
-                            ui.add_enabled_ui(!chat.busy(),|ui|{if let Some(extensions)=self.extensions.as_mut(){extensions.show(ui);}});
+                            ui.heading("复用本机 Codex"); ui.label("MCP、Skill、插件、模型服务及登录均由 Codex CLI 原生管理。Rust Todo 不再独立读取或管理这些配置。配置变更在下次对话启动时生效。");
                         }else{let _=chat.settings_ui(ui);}
                     }
                 });

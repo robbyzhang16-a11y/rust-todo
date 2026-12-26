@@ -1,11 +1,6 @@
 //! Regression suite for chat storage, recovery, bridge and egui rendering.
-use super::agent::{
-    build_user_prompt, run_agent, safe_error, Bridge, ToolOp, ToolRequest, WorkerEvent,
-    UPDATE_INTERRUPTED,
-};
-#[cfg(windows)]
-use super::config::default_system_prompt;
-use super::config::{Settings, DEFAULT_PROMPT, SETTINGS_RECOVERY_FILE};
+use super::agent::{build_user_prompt, ToolOp, ToolRequest, WorkerEvent, UPDATE_INTERRUPTED};
+use super::config::{Settings, DEFAULT_PROMPT, SETTINGS_FILE, SETTINGS_RECOVERY_FILE};
 use super::history::{
     load_history, now_seconds, session_title, ChatHistory, ChatLine, ChatLog, ChatReference,
     ChatSession, SessionDraft,
@@ -13,10 +8,9 @@ use super::history::{
 use super::storage::atomic_json;
 use super::ui::{chat_input, markdown_blocks, render_code_block, user_bubble, MarkdownBlock};
 use super::ChatPanel;
-use agentai::{Conversation, Message};
 use eframe::egui::{self, Context, Rect, Vec2};
-use serde_json::{json, Value};
-use std::{collections::HashMap, fs, path::PathBuf, sync::mpsc, time::Duration};
+use serde_json::json;
+use std::{collections::HashMap, fs, path::PathBuf, sync::mpsc};
 use tokio::sync::oneshot;
 
 #[test]
@@ -24,36 +18,29 @@ fn config_and_history_without_secret_leak() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("ai.json");
     let s = Settings {
-        base_url: "http://127.0.0.1:8888/v1".into(),
         model: "model".into(),
-        api_key: String::new(),
         system_prompt: "自定义提示语".into(),
-        full_access: true,
-        history_days: 30,
+        ..Default::default()
     };
-    assert_eq!(s.endpoint().unwrap(), "http://127.0.0.1:8888/v1/");
     s.save(&p).unwrap();
     assert_eq!(Settings::load(&p).unwrap().model, "model");
     assert_eq!(Settings::load(&p).unwrap().system_prompt, "自定义提示语");
-    let mut full = s.clone();
-    full.base_url = "http://127.0.0.1:8888/v1/responses".into();
-    assert_eq!(full.endpoint().unwrap(), s.endpoint().unwrap());
-    fs::write(
-        &p,
-        r#"{"base_url":"https://example.com/v1","model":"old","protected_key":[]}"#,
-    )
-    .unwrap();
-    assert_eq!(Settings::load(&p).unwrap().system_prompt, DEFAULT_PROMPT);
-    assert!(Settings::load(&p).unwrap().full_access);
-    assert_eq!(Settings::load(&p).unwrap().history_days, 30);
-    let mut confirm = s.clone();
-    confirm.full_access = false;
-    confirm.save(&p).unwrap();
-    assert!(!Settings::load(&p).unwrap().full_access);
-    let mut bad = s.clone();
-    bad.base_url = "file:///tmp/key".into();
-    assert!(bad.endpoint().is_err());
-    assert!(!safe_error("secret-error", "secret").contains("secret"));
+    fs::write(dir.path().join("ai-settings.json"),r#"{"base_url":"https://example.com/v1","model":"old","protected_key":[1,2,3],"system_prompt":"旧提示语","full_access":true,"history_days":17}"#).unwrap();
+    let legacy = fs::read(dir.path().join("ai-settings.json")).unwrap();
+    let migrated = super::config::load_config(dir.path()).settings;
+    assert_eq!(migrated.system_prompt, "旧提示语");
+    assert_eq!(migrated.history_days, 17);
+    assert!(migrated.model.is_empty());
+    assert!(!migrated.full_access);
+    migrated.save(&dir.path().join(SETTINGS_FILE)).unwrap();
+    assert_eq!(
+        fs::read(dir.path().join("ai-settings.json")).unwrap(),
+        legacy
+    );
+    assert!(!fs::read_to_string(dir.path().join(SETTINGS_FILE))
+        .unwrap()
+        .contains("protected_key"));
+    assert_eq!(Settings::default().system_prompt, DEFAULT_PROMPT);
     let c = ChatLog::default();
     atomic_json(&dir.path().join("chat.json"), &c).unwrap();
     let _: ChatLog =
@@ -262,16 +249,9 @@ fn forced_update_cancels_active_worker_and_restores_all_session_drafts() {
         .is_some_and(|trace| trace.state == "cancelled")));
     assert!(restored
         .log
-        .conversation
-        .messages
+        .lines
         .iter()
-        .any(|m| m.text().as_deref() == Some("正在回答的问题")));
-    assert!(restored
-        .log
-        .conversation
-        .messages
-        .iter()
-        .any(|m| m.text().as_deref() == Some(UPDATE_INTERRUPTED)));
+        .any(|l| l.text == "正在回答的问题"));
     restored.switch_to(inactive);
     assert_eq!(restored.input, "历史会话未发送");
     assert_eq!(restored.references, vec![ChatReference::Note(note)]);
@@ -284,16 +264,11 @@ fn forced_update_keeps_already_completed_queued_worker_result() {
     panel.log = test_log("问题");
     let (tx, rx) = mpsc::channel();
     panel.rx = Some(rx);
-    let history = Conversation::from(vec![Message::user("问题"), Message::assistant("完整回复")]);
-    tx.send(WorkerEvent::Done(
-        history.clone(),
-        Some("完整回复".into()),
-        None,
-    ))
-    .unwrap();
+    tx.send(WorkerEvent::TextComplete("完整回复".into()))
+        .unwrap();
+    tx.send(WorkerEvent::Done(None)).unwrap();
     assert!(panel.prepare_update_restart());
     let restored = ChatPanel::load(d.path().to_path_buf());
-    assert_eq!(restored.log.conversation, history);
     assert!(restored.log.lines.iter().any(|l| l.text == "完整回复"));
     assert!(!restored
         .log
@@ -306,19 +281,16 @@ fn forced_update_recovers_incomplete_ai_settings_and_cancel_keeps_draft_in_memor
     let d = tempfile::tempdir().unwrap();
     let mut panel = ChatPanel::load(d.path().to_path_buf());
     panel.settings.model = "saved-model".into();
-    panel
-        .settings
-        .save(&d.path().join("ai-settings.json"))
-        .unwrap();
+    panel.settings.save(&d.path().join(SETTINGS_FILE)).unwrap();
     panel.begin_settings();
     let draft = panel.setting_draft.as_mut().unwrap();
     draft.model = "未完成模型".into();
-    draft.base_url = "尚未填写完整的 URL".into();
+    draft.codex_path = "尚未填写完整的路径".into();
     draft.system_prompt = "新提示语".into();
     #[cfg(windows)]
     {
-        draft.api_key = "fixture-secret-not-plaintext".into();
-        draft.base_url = "https://user:recovery-password@example.com".into();
+        draft.codex_path = "fixture-secret-not-plaintext".into();
+        draft.system_prompt = "recovery-password".into();
     }
     let expected = draft.clone();
     assert!(
@@ -374,7 +346,7 @@ fn history_retention_uses_message_activity_and_preserves_current_busy_and_drafts
     let now = now_seconds();
     let mut settings = Settings::default();
     settings.history_days = 7;
-    settings.save(&d.path().join("ai-settings.json")).unwrap();
+    settings.save(&d.path().join(SETTINGS_FILE)).unwrap();
     let path = d.path().join("ai-chat.json");
     atomic_json(
         &path,
@@ -438,6 +410,10 @@ fn cannot_send_if_history_cannot_be_saved_keeps_composer_draft() {
     let d = tempfile::tempdir().unwrap();
     let mut panel = ChatPanel::load(d.path().to_path_buf());
     panel.settings.model = "test-model".into();
+    panel.settings.codex_path = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     panel.input = "保留未发送内容".into();
     // Force an atomic replacement failure without contacting any model.
     fs::create_dir(d.path().join("ai-chat.json")).unwrap();
@@ -539,108 +515,6 @@ fn code_blocks_preserve_literal_code_and_copy_at_widget() {
     );
 }
 #[test]
-fn mcp_approval_follows_full_access() {
-    let d = tempfile::tempdir().unwrap();
-    let mut panel = ChatPanel::load(d.path().to_path_buf());
-    assert!(panel.settings.full_access);
-    let (tx, rx) = mpsc::channel();
-    panel.rx = Some(rx);
-    let op = || ToolOp::ApproveMcp {
-        server: "local-test".into(),
-        tool: "example".into(),
-        arguments: json!({"message":"test"}),
-    };
-    let (reply, mut result) = oneshot::channel();
-    tx.send(WorkerEvent::Request(ToolRequest { op: op(), reply }))
-        .unwrap();
-    panel.poll();
-    assert!(
-        panel.pending.is_empty(),
-        "Full Access never opens MCP approval"
-    );
-    let mut ready = panel.take_ready();
-    assert_eq!(ready.len(), 1);
-    ready.pop().unwrap().finish(Ok(json!({"approved":true})));
-    assert_eq!(result.try_recv().unwrap().unwrap()["approved"], true);
-    panel.settings.full_access = false;
-    let (reply, mut result) = oneshot::channel();
-    tx.send(WorkerEvent::Request(ToolRequest { op: op(), reply }))
-        .unwrap();
-    panel.poll();
-    assert!(panel.take_ready().is_empty());
-    assert_eq!(panel.pending.len(), 1);
-    panel.cancel_run();
-    assert!(result.try_recv().unwrap().is_err());
-}
-#[cfg(windows)]
-#[test]
-fn dpapi_roundtrip() {
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("settings.json");
-    let s = Settings {
-        base_url: "https://example.com/v1".into(),
-        model: "test".into(),
-        api_key: "private-test-key".into(),
-        system_prompt: default_system_prompt(),
-        full_access: true,
-        history_days: 30,
-    };
-    s.save(&p).unwrap();
-    assert!(!fs::read_to_string(&p).unwrap().contains(&s.api_key));
-    assert_eq!(Settings::load(&p).unwrap().api_key, s.api_key);
-}
-#[test]
-fn tool_definitions_and_gui_channel() {
-    let (tx, rx) = mpsc::channel();
-    let bridge = Bridge {
-        tx,
-        ctx: Context::default(),
-        extensions: Default::default(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let t = std::thread::spawn(move || rt.block_on(bridge.list_tasks(Some("会议".into()))));
-    let WorkerEvent::Request(r) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
-        panic!("tool request")
-    };
-    assert!(matches!(&r.op,ToolOp::ListTasks{query} if query=="会议"));
-    r.finish(Ok(json!({"total":0})));
-    assert_eq!(t.join().unwrap().unwrap(), "{\"total\":0}");
-}
-#[test]
-fn project_write_bridge_respects_permission_and_preserves_properties() {
-    let (tx, rx) = mpsc::channel();
-    let bridge = Bridge {
-        tx,
-        ctx: Context::default(),
-        extensions: Default::default(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let t = std::thread::spawn(move || {
-        rt.block_on(bridge.write_project(
-            None,
-            Some(7),
-            Some("测试".into()),
-            Some([("api".into(), "example".into())].into()),
-        ))
-    });
-    let WorkerEvent::Request(r) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
-        panic!("project tool request")
-    };
-    assert!(
-        matches!(&r.op,ToolOp::WriteProject{parent:Some(7),title:Some(title),properties:Some(props),..} if title=="测试"&&props["api"]=="example")
-    );
-    assert!(r.op.requires_approval(false));
-    assert!(!r.op.requires_approval(true));
-    r.finish(Ok(json!({"saved":true})));
-    assert_eq!(t.join().unwrap().unwrap(), "{\"saved\":true}");
-}
-#[test]
 fn write_requests_wait_for_explicit_confirmation_and_stop_cancels() {
     let d = tempfile::tempdir().unwrap();
     let mut panel = ChatPanel::load(d.path().to_path_buf());
@@ -726,7 +600,7 @@ fn write_requests_wait_for_explicit_confirmation_and_stop_cancels() {
 fn full_access_passes_writes_to_gui_without_approval_and_references_are_not_sent() {
     let dir = tempfile::tempdir().unwrap();
     let mut panel = ChatPanel::load(dir.path().to_path_buf());
-    assert!(panel.settings.full_access);
+    panel.settings.full_access = true;
     let (tx, rx) = mpsc::channel();
     panel.rx = Some(rx);
     let (reply, mut result) = oneshot::channel();
@@ -925,7 +799,7 @@ fn markdown_table_renders_cells_instead_of_pipe_delimiters_and_ui_hides_sender_t
     assert!(found.iter().any(|s| s == "工作记录"));
     assert!(!found.iter().any(|s| s.contains("|---")));
     assert!(!found.iter().any(|s| s == "你" || s == "AI"));
-    assert!(found.iter().any(|s| s == "Full Access"));
+    assert!(found.iter().any(|s| s == "确认模式"));
 }
 #[test]
 fn approved_layout_renders_right_aligned_bubbles_and_expandable_tool_cards() {
@@ -1168,213 +1042,4 @@ fn optional_chat_snapshot() {
         .unwrap(),
     )
     .unwrap();
-}
-// Exercise the real AgentAI + GenAI HTTP adapter, streaming tool call and second model round
-// against a local mock endpoint. No paid API or credentials are used.
-#[test]
-fn agentai_streams_and_invokes_registered_tool_beyond_eight_rounds() {
-    use std::{
-        io::{Read, Write},
-        net::{TcpListener, TcpStream},
-        time::Instant,
-    };
-    let listener = match TcpListener::bind("127.0.0.1:0") {
-        Ok(l) => l,
-        Err(e) if cfg!(not(windows)) && e.kind() == std::io::ErrorKind::PermissionDenied => return,
-        Err(e) => panic!("local mock server: {e}"),
-    };
-    listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap();
-    fn accept(l: &TcpListener) -> TcpStream {
-        let start = Instant::now();
-        loop {
-            match l.accept() {
-                Ok((s, _)) => return s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(start.elapsed() < Duration::from_secs(20), "mock timed out");
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) => panic!("{e}"),
-            }
-        }
-    }
-    fn request(s: &mut TcpStream) -> (String, Value) {
-        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-        let mut b = vec![];
-        let mut temp = [0; 4096];
-        let (header_end, len) = loop {
-            let n = s.read(&mut temp).unwrap();
-            assert!(n > 0, "HTTP EOF");
-            b.extend_from_slice(&temp[..n]);
-            if let Some(pos) = b.windows(4).position(|w| w == b"\r\n\r\n") {
-                let h = String::from_utf8_lossy(&b[..pos]);
-                let len = h
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                break (pos + 4, len);
-            }
-        };
-        while b.len() < header_end + len {
-            let n = s.read(&mut temp).unwrap();
-            assert!(n > 0);
-            b.extend_from_slice(&temp[..n]);
-        }
-        (
-            String::from_utf8_lossy(&b[..header_end]).into_owned(),
-            serde_json::from_slice(&b[header_end..header_end + len]).unwrap(),
-        )
-    }
-    fn event(value: Value) -> String {
-        format!("data: {}\n\n", value)
-    }
-    fn completed(id: &str, output: Vec<Value>) -> String {
-        event(
-            json!({"type":"response.completed","response":{"id":id,"status":"completed","model":"mock-model","output":output}}),
-        )
-    }
-    fn respond(s: &mut TcpStream, body: String) {
-        write!(s,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
-        s.flush().unwrap();
-    }
-    let server = std::thread::spawn(move || {
-        let mut first = accept(&listener);
-        let (headers, body) = request(&mut first);
-        assert!(headers.starts_with("POST /v1/responses "));
-        assert!(headers
-            .to_lowercase()
-            .contains("authorization: bearer local-test"));
-        assert_eq!(body["model"], "mock-model");
-        assert_eq!(body["store"], false);
-        assert!(body["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("自定义测试系统提示语"));
-        assert!(body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == "list_tasks"));
-        // Ten independently streamed tool calls exercise the real runtime
-        // beyond the former eight-round cap.
-        let mut request_socket = first;
-        for round in 1..=10 {
-            if round > 1 {
-                request_socket = accept(&listener);
-                let (_, body) = request(&mut request_socket);
-                assert!(body["input"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|m| m["type"] == "function_call_output"
-                        && m["output"].to_string().contains("total")));
-            }
-            let fc = format!("fc-{round}");
-            let call_id = format!("call-{round}");
-            let resp = format!("resp-{round}");
-            let args = r#"{"query":"会议"}"#;
-            let call = json!({"type":"function_call","id":fc,"call_id":call_id,"name":"list_tasks","arguments":args,"status":"completed"});
-            respond(
-                &mut request_socket,
-                event(
-                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":fc,"call_id":call_id,"name":"list_tasks","arguments":""}}),
-                ) + &event(
-                    json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":args}),
-                ) + &event(
-                    json!({"type":"response.output_item.done","output_index":0,"item":call.clone()}),
-                ) + &completed(&resp, vec![call]),
-            );
-        }
-        drop(request_socket);
-        let mut second = accept(&listener);
-        let (headers, body) = request(&mut second);
-        assert!(headers.starts_with("POST /v1/responses "));
-        assert!(body["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["type"] == "function_call_output"
-                && m["output"].to_string().contains("total")));
-        respond(
-            &mut second,
-            event(
-                json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"已找到"}),
-            ) + &event(
-                json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"0 项"}),
-            ) + &completed(
-                "resp-11",
-                vec![
-                    json!({"type":"message","id":"msg-2","role":"assistant","content":[{"type":"output_text","text":"已找到0 项","annotations":[]}]}),
-                ],
-            ),
-        );
-    });
-    let (tx, rx) = mpsc::channel();
-    let (stop, stop_rx) = oneshot::channel();
-    let bridge = Bridge {
-        tx,
-        ctx: Context::default(),
-        extensions: Default::default(),
-    };
-    let settings = Settings {
-        base_url: format!("http://{addr}/v1"),
-        model: "mock-model".into(),
-        api_key: "local-test".into(),
-        system_prompt: "自定义测试系统提示语".into(),
-        full_access: true,
-        history_days: 30,
-    };
-    let runner = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(run_agent(
-                settings,
-                Conversation::default(),
-                "会议任务".into(),
-                bridge,
-                stop_rx,
-            ))
-    });
-    let mut text = String::new();
-    let mut called = 0;
-    let mut progress_seen = false;
-    loop {
-        match rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("agent output")
-        {
-            WorkerEvent::Request(req) => {
-                assert!(matches!(&req.op,ToolOp::ListTasks{query} if query=="会议"));
-                called += 1;
-                req.finish(Ok(json!({"total":0,"tasks":[]})));
-            }
-            WorkerEvent::Progress(p) => {
-                assert!(p
-                    .new_messages()
-                    .iter()
-                    .any(|m| m.text().as_deref() == Some("会议任务")));
-                progress_seen = true;
-            }
-            WorkerEvent::Text(t) => text.push_str(&t),
-            WorkerEvent::Done(c, r, error) => {
-                assert!(error.is_none(), "{error:?}");
-                assert!(!c.messages.is_empty());
-                assert!(r.unwrap_or_default().contains("0 项"));
-                break;
-            }
-            _ => {}
-        }
-    }
-    drop(stop);
-    runner.join().unwrap();
-    server.join().unwrap();
-    assert_eq!(called, 10);
-    assert!(progress_seen);
-    assert!(text.contains("已找到0 项"));
 }

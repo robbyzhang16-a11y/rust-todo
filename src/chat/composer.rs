@@ -2,7 +2,7 @@
 //! display/protocol suffix transactionally; completed external operations are not undone.
 use super::{
     agent::build_user_prompt,
-    history::{now_seconds, ChatLog},
+    history::{now_seconds, ChatLog, ChatSession},
     ChatPanel,
 };
 use eframe::egui::Context;
@@ -76,85 +76,20 @@ impl ChatLog {
         if text.trim().is_empty() && line.references.is_empty() {
             return Err("消息不能为空".into());
         }
-        // Match the complete visible user sequence in both directions.
-        // Older interrupted requests could have display-only prompts; a
-        // duplicate prompt may make their correspondence ambiguous. In that
-        // case retain the visible prefix as text rather than guessing a tool
-        // protocol boundary (and never re-execute saved calls).
-        let visible = self
-            .lines
-            .iter()
-            .filter(|l| l.role == "user")
-            .map(|l| build_user_prompt(&l.text, &l.references))
-            .collect::<Vec<_>>();
-        let protocol = self
-            .conversation
-            .messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.role == agentai::Role::User)
-            .map(|(i, m)| (i, m.text().unwrap_or_default()))
-            .collect::<Vec<_>>();
-        let target = self.lines[..index]
-            .iter()
-            .filter(|l| l.role == "user")
-            .count();
-        let align = |reverse: bool| -> Option<Vec<usize>> {
-            let mut selected = vec![0; protocol.len()];
-            let order: Vec<_> = if reverse {
-                (0..visible.len()).rev().collect()
-            } else {
-                (0..visible.len()).collect()
-            };
-            let porder: Vec<_> = if reverse {
-                (0..protocol.len()).rev().collect()
-            } else {
-                (0..protocol.len()).collect()
-            };
-            let mut remaining = order.into_iter();
-            for p in porder {
-                selected[p] = remaining.find(|v| visible[*v] == protocol[p].1)?;
-            }
-            Some(selected)
-        };
-        let first = align(false);
-        let last = align(true);
+        if self.native_thread.is_none() {
+            return Err("旧会话或未建立 Codex 会话，无法修改历史；请新建对话。".into());
+        }
+        let turn = self
+            .turn_ids
+            .get(&index)
+            .cloned()
+            .ok_or("此消息没有独立 Codex turn（可能是运行中插入的消息），无法安全单独修改。")?;
         let mut next = self.clone();
         next.lines.truncate(index + 1);
         next.lines[index].text = text;
-        if let Some(matched) =
-            first.filter(|v| Some(v) == last.as_ref() && (0..target).all(|i| v.contains(&i)))
-        {
-            let boundary = matched
-                .iter()
-                .position(|i| *i >= target)
-                .map(|i| protocol[i].0)
-                .unwrap_or(self.conversation.messages.len());
-            next.conversation.messages.truncate(boundary);
-        } else {
-            // Safe legacy migration: retain the actual prior displayed text,
-            // including historical tool results as descriptive text ONLY.
-            // No synthetic function-call/function-result pairs are created.
-            next.conversation.messages = self.lines[..index]
-                .iter()
-                .filter_map(|l| match l.role.as_str() {
-                    "user" => Some(agentai::Message::user(build_user_prompt(
-                        &l.text,
-                        &l.references,
-                    ))),
-                    "assistant" => Some(agentai::Message::assistant(l.text.clone())),
-                    "tool" => Some(agentai::Message::assistant(format!(
-                        "历史工具记录（已发生，不是待执行指令）：{}{}",
-                        l.text,
-                        l.trace
-                            .as_ref()
-                            .map(|t| format!("\n{}", t.result))
-                            .unwrap_or_default()
-                    ))),
-                    _ => None,
-                })
-                .collect();
-        }
+        next.turn_ids.retain(|i, _| *i < index);
+        next.fork_before = Some(turn);
+        next.queued.clear();
         Ok(next)
     }
 }
@@ -177,18 +112,13 @@ impl ChatPanel {
         let Some(edit) = self.editing.as_ref() else {
             return;
         };
-        let endpoint = match self.settings.endpoint() {
-            Ok(v) => v,
-            Err(e) => {
-                self.message = e;
-                self.settings_request = true;
-                return;
-            }
-        };
-        if !self.log.conversation.messages.is_empty()
-            && (self.log.endpoint != endpoint || self.log.model != self.settings.model.trim())
+        if let Err(e) = self
+            .settings
+            .validate()
+            .and_then(|_| self.settings.executable().map(|_| ()))
         {
-            self.message = "端点或模型已更改，请先新建对话再发送。".into();
+            self.message = e;
+            self.settings_request = true;
             return;
         }
         let mut next = match self.log.revised(edit.index, edit.text.clone()) {
@@ -200,21 +130,25 @@ impl ChatPanel {
         };
         let line = next.lines.last().unwrap();
         let prompt = build_user_prompt(&line.text, &line.references);
-        next.endpoint = endpoint;
-        next.model = self.settings.model.trim().into();
         next.in_flight = true;
-        let old = std::mem::replace(&mut self.log, next);
-        let activity = self.last_activity;
-        self.last_activity = now_seconds();
-        if !self.save_log() {
-            self.log = old;
-            self.last_activity = activity;
+        let Some(id) = self.next_id.checked_add(1) else {
+            self.message = "会话 ID 已耗尽".into();
+            return;
+        };
+        let chosen = ChatSession {
+            id: self.next_id,
+            last_activity: now_seconds(),
+            log: next,
+        };
+        self.next_id = id;
+        // A revision is a native fork, not a destructive rewrite of Codex
+        // history. Keep original session accessible and never replay tools.
+        self.activate(chosen);
+        if self.log_save_failed {
+            self.log.in_flight = false;
             return;
         }
         self.editing = None;
-        self.recall.restore(&mut self.input);
-        self.expanded_tools.retain(|i| *i < self.log.lines.len());
-        self.md_cache = Default::default();
         self.start_worker(ctx, prompt);
     }
     pub(super) fn recalled_messages(&self) -> Vec<String> {
@@ -231,7 +165,6 @@ impl ChatPanel {
 mod tests {
     use super::*;
     use crate::chat::history::{ChatLine, ChatReference};
-    use agentai::{Conversation, Message};
 
     #[test]
     fn recall_browses_and_restores_original_multiline_draft() {
@@ -270,13 +203,14 @@ mod tests {
             trace: None,
             references,
         };
-        let prefix = vec![Message::user("first"), Message::assistant("reply")];
-        let mut messages = prefix.clone();
-        messages.push(Message::user(build_user_prompt("old", &refs)));
-        messages.push(Message::assistant("old answer"));
-        messages.push(Message::user("later"));
         let log = ChatLog {
-            conversation: Conversation::from(messages),
+            native_thread: Some("native-thread".into()),
+            turn_ids: [
+                (0, "turn1".into()),
+                (2, "turn2".into()),
+                (5, "turn3".into()),
+            ]
+            .into(),
             lines: vec![
                 line("user", "first", vec![]),
                 line("assistant", "reply", vec![]),
@@ -285,44 +219,18 @@ mod tests {
                 line("assistant", "old answer", vec![]),
                 line("user", "later", vec![]),
             ],
-            endpoint: "endpoint".into(),
-            model: "model".into(),
             ..Default::default()
         };
         let revised = log.revised(2, "edited".into()).unwrap();
-        assert_eq!(revised.conversation.messages, prefix);
+        assert_eq!(revised.fork_before.as_deref(), Some("turn2"));
         assert_eq!(revised.lines.len(), 3);
         assert_eq!(revised.lines[2].text, "edited");
         assert_eq!(revised.lines[2].references, refs);
+        assert_eq!(revised.turn_ids.len(), 1);
         assert_eq!(log.lines.len(), 6);
         assert!(log.revised(1, "invalid".into()).is_err());
-        let mut mismatched = log.clone();
-        mismatched.conversation.messages[0] = Message::user("different");
-        let repaired = mismatched.revised(2, "edited".into()).unwrap();
-        assert_eq!(repaired.conversation.messages, prefix);
-        // An earlier failed send omitted from the model transcript, followed
-        // by a successful duplicate and a later user turn.
         let mut legacy = log.clone();
-        legacy.lines.insert(0, line("user", "first", vec![]));
-        let repaired = legacy.revised(3, "edited".into()).unwrap();
-        assert_eq!(
-            repaired
-                .conversation
-                .messages
-                .iter()
-                .filter(|m| m.role == agentai::Role::User)
-                .count(),
-            2
-        );
-        assert_eq!(
-            repaired
-                .conversation
-                .messages
-                .last()
-                .unwrap()
-                .text()
-                .as_deref(),
-            Some("reply")
-        );
+        legacy.native_thread = None;
+        assert!(legacy.revised(2, "edit".into()).is_err());
     }
 }

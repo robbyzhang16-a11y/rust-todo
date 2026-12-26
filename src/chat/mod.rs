@@ -1,5 +1,5 @@
 //! AI chat subsystem: session orchestration on the GUI thread, isolated
-//! AgentAI execution, encrypted model settings and local conversation history.
+//! Codex CLI execution, local display cache and drafts.
 mod agent;
 mod composer;
 mod config;
@@ -10,10 +10,10 @@ mod storage;
 mod tests;
 mod ui;
 
+pub(crate) use agent::handle_command_line;
 pub use agent::{ToolOp, ToolRequest};
 
 use agent::WorkerEvent;
-use agentai::RunProgress;
 use config::{Settings, SETTINGS_RECOVERY_FILE};
 use egui_commonmark::CommonMarkCache;
 use history::{now_seconds, ChatLog, ChatReference, ChatSession, SessionDraft};
@@ -53,13 +53,12 @@ pub struct ChatPanel {
     editing: Option<composer::EditMessage>,
     rx: Option<mpsc::Receiver<WorkerEvent>>,
     cancel: Option<oneshot::Sender<()>>,
-    run_progress: Option<RunProgress>,
+    steer_tx: Option<mpsc::Sender<String>>,
     pending: VecDeque<ToolRequest>,
     ready: Vec<ToolRequest>,
     status: String,
     streaming: String,
     stopping: bool,
-    steering: bool,
     run_ctx: Option<eframe::egui::Context>,
     next_checkpoint: std::time::Instant,
     checkpoint_dirty: bool,
@@ -150,13 +149,12 @@ impl ChatPanel {
             editing: None,
             rx: None,
             cancel: None,
-            run_progress: None,
+            steer_tx: None,
             pending: VecDeque::new(),
             ready: vec![],
             status: String::new(),
             streaming: String::new(),
             stopping: false,
-            steering: false,
             run_ctx: None,
             next_checkpoint: std::time::Instant::now(),
             checkpoint_dirty: false,
@@ -184,23 +182,18 @@ impl ChatPanel {
                 &panel.dir,
                 "AI 会话读取",
                 "会话文件无法解析；原文件已保留",
-                &[&panel.settings.api_key],
+                &[],
             );
         }
         if let Some(e) = &panel.settings_error {
-            crate::diagnostics::record_error(
-                &panel.dir,
-                "AI 配置读取",
-                e,
-                &[&panel.settings.api_key],
-            );
+            crate::diagnostics::record_error(&panel.dir, "AI 配置读取", e, &[]);
         }
         if settings_recovery_failed {
             crate::diagnostics::record_error(
                 &panel.dir,
                 "AI 配置恢复",
                 "无法恢复配置草稿；原文件已保留",
-                &[&panel.settings.api_key],
+                &[],
             );
         }
         if corrupt_draft_recovery_failed {
@@ -208,7 +201,7 @@ impl ChatPanel {
                 &panel.dir,
                 "AI 草稿恢复",
                 "无法恢复输入草稿；原文件已保留",
-                &[&panel.settings.api_key],
+                &[],
             );
         }
         panel

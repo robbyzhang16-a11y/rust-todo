@@ -1,4 +1,4 @@
-//! Model configuration, credential protection, and incomplete-form recovery.
+//! Codex CLI preferences and incomplete-form recovery; native auth is managed by Codex.
 use super::{
     storage::{atomic_json, remove_if_present},
     ChatPanel,
@@ -9,19 +9,17 @@ pub(super) const DEFAULT_PROMPT:&str="你是我的个人工作助手，帮助我
 pub(super) fn default_system_prompt() -> String {
     DEFAULT_PROMPT.to_owned()
 }
-fn default_full_access() -> bool {
-    true
-}
 fn default_history_days() -> u32 {
     30
 }
 pub(super) const MAX_HISTORY_DAYS: u32 = 36500;
-pub(super) const SETTINGS_RECOVERY_FILE: &str = "ai-settings-draft.json";
+pub(super) const SETTINGS_RECOVERY_FILE: &str = "codex-settings-draft.json";
+pub(super) const SETTINGS_FILE: &str = "codex-settings.json";
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Settings {
-    pub(super) base_url: String,
+    pub(super) codex_path: String,
     pub(super) model: String,
-    pub(super) api_key: String,
     pub(super) system_prompt: String,
     pub(super) full_access: bool,
     pub(super) history_days: u32,
@@ -29,122 +27,126 @@ pub(super) struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            base_url: "https://api.openai.com/v1".into(),
+            codex_path: String::new(),
             model: String::new(),
-            api_key: String::new(),
             system_prompt: default_system_prompt(),
-            full_access: true,
+            // Legacy Full Access authorized only named app/MCP tools. Codex can
+            // execute native shell commands, so require an explicit new choice.
+            full_access: false,
             history_days: default_history_days(),
         }
     }
 }
-#[derive(Serialize, Deserialize)]
-struct DiskSettings {
-    base_url: String,
-    model: String,
-    #[serde(default)]
-    protected_key: Vec<u8>,
-    #[serde(default = "default_system_prompt")]
-    system_prompt: String,
-    #[serde(default = "default_full_access")]
-    full_access: bool,
-    #[serde(default = "default_history_days")]
-    history_days: u32,
-}
 impl Settings {
-    pub(super) fn endpoint(&self) -> Result<String, String> {
-        let mut url = url::Url::parse(self.base_url.trim()).map_err(|_| "Base URL 无效")?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("请输入 HTTP/HTTPS API 基础地址，不包含凭证、查询参数或片段".into());
-        }
-        if url
-            .path()
-            .trim_end_matches('/')
-            .ends_with("/chat/completions")
-        {
-            return Err("已切换到 Responses API，请填写 /v1 或 /v1/responses 地址".into());
-        }
-        let base = url.path().trim_end_matches('/');
-        let base = base.strip_suffix("/responses").unwrap_or(base);
-        let path = format!("{base}/");
-        url.set_path(&path);
-        if self.model.trim().is_empty() {
-            return Err("请填写模型名称".into());
-        }
-        if self.api_key.contains(['\r', '\n']) {
-            return Err("API Key 不能包含换行".into());
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.codex_path.contains(['\r', '\n', '\0']) || self.model.contains(['\r', '\n', '\0']) {
+            return Err("Codex 路径或模型名称无效".into());
         }
         if self.system_prompt.len() > 128 * 1024 {
             return Err("系统提示语过长".into());
         }
-        Ok(url.into())
+        if !(1..=MAX_HISTORY_DAYS).contains(&self.history_days) {
+            return Err("会话保留天数超出范围".into());
+        }
+        Ok(())
     }
     pub(super) fn load(path: &Path) -> Result<Self, String> {
         match fs::read(path) {
-            Ok(b) => {
-                let v: DiskSettings = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
-                let key = if v.protected_key.is_empty() {
-                    String::new()
-                } else {
-                    String::from_utf8(crypt(&v.protected_key, false)?)
-                        .map_err(|_| "API Key 无法解码")?
-                };
-                Ok(Self {
-                    base_url: v.base_url,
-                    model: v.model,
-                    api_key: key,
-                    system_prompt: v.system_prompt,
-                    full_access: v.full_access,
-                    history_days: v.history_days.clamp(1, MAX_HISTORY_DAYS),
-                })
-            }
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| e.to_string()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.to_string()),
         }
     }
     pub(super) fn save(&self, path: &Path) -> Result<(), String> {
-        // A user may configure retention before choosing a model. Validate the address
-        // and other settings without requiring a model until they send a message.
-        let mut validated = self.clone();
-        if validated.model.trim().is_empty() {
-            validated.model = "_".into();
-        }
-        validated.endpoint()?;
-        if !(1..=MAX_HISTORY_DAYS).contains(&self.history_days) {
-            return Err("会话保留天数超出范围".into());
-        }
+        self.validate()?;
         self.persist_draft(path)
     }
-    // Recovery keeps even incomplete or invalid UI edits without applying them.
-    // Never bypass DPAPI for the API key, even in recovery files.
     fn persist_draft(&self, path: &Path) -> Result<(), String> {
-        let protected_key = if self.api_key.is_empty() {
-            vec![]
-        } else {
-            crypt(self.api_key.as_bytes(), true)?
-        };
-        atomic_json(
-            path,
-            &DiskSettings {
-                base_url: self.base_url.clone(),
-                model: self.model.clone(),
-                protected_key,
-                system_prompt: self.system_prompt.clone(),
-                full_access: self.full_access,
-                history_days: self.history_days,
-            },
-        )
+        atomic_json(path, self)
+    }
+    pub(super) fn executable(&self) -> Result<std::path::PathBuf, String> {
+        if !self.codex_path.trim().is_empty() {
+            let p = std::path::PathBuf::from(self.codex_path.trim());
+            if p.is_absolute() && p.is_file() {
+                #[cfg(windows)]
+                if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                    return Err("请选择 Codex 原生 codex.exe，而非 .cmd 或脚本".into());
+                }
+                return Ok(p);
+            }
+            return Err("Codex CLI 路径无效，请在设置中选择可执行文件".into());
+        }
+        detect_codex()
+            .ok_or_else(|| "未检测到 Codex CLI，请安装 Codex 或在设置中填写 codex.exe 路径".into())
     }
 }
-// The in-progress settings form can even contain credentials accidentally
-// pasted into a field other than API Key. On the Windows target encrypt the
-// complete recovery document, not merely the normal API Key field.
+pub(super) fn detect_codex() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(
+            std::env::split_paths(&path)
+                .map(|d| d.join(if cfg!(windows) { "codex.exe" } else { "codex" })),
+        );
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let npm = std::path::PathBuf::from(appdata).join("npm");
+            candidates.push(npm.join("codex.exe"));
+            for suffix in [
+                "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+                "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+                "node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
+                "node_modules/@openai/codex/node_modules/@openai/codex-win32-arm64/vendor/aarch64-pc-windows-msvc/bin/codex.exe",
+                "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe",
+                "node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex/codex.exe",
+                "node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe",
+            ] { candidates.push(npm.join(suffix)); }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = std::path::PathBuf::from(local);
+            for suffix in [
+                "Programs/Codex/resources/codex.exe",
+                "OpenAI/Codex/codex.exe",
+                "OpenAI/Codex/bin/codex.exe",
+                "Microsoft/WinGet/Links/codex.exe",
+            ] {
+                candidates.push(local.join(suffix));
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let home = std::path::PathBuf::from(home);
+            candidates.push(home.join(".local/bin/codex.exe"));
+            for root in [
+                home.join(".vscode/extensions"),
+                home.join(".vscode-insiders/extensions"),
+            ] {
+                if let Ok(entries) = std::fs::read_dir(root) {
+                    for entry in entries.take(512).filter_map(Result::ok) {
+                        if entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("openai.chatgpt-")
+                        {
+                            for sub in [
+                                "bin/windows-x86_64/codex.exe",
+                                "bin/windows-aarch64/codex.exe",
+                                "bin/win32-x64/codex.exe",
+                            ] {
+                                candidates.push(entry.path().join(sub));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.is_absolute() && p.is_file())
+}
+// Encrypt the complete in-progress settings recovery on Windows, since
+// custom instructions or accidental pasted text can contain sensitive data.
 #[cfg(windows)]
 #[derive(Serialize, Deserialize)]
 struct EncryptedSettingsRecovery {
@@ -236,11 +238,6 @@ fn crypt(bytes: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     };
     Ok(value)
 }
-#[cfg(not(windows))]
-fn crypt(_: &[u8], _: bool) -> Result<Vec<u8>, String> {
-    Err("此平台不提供 Windows DPAPI 密钥存储".into())
-}
-
 /// Settings loading does not open an editor or modify any file. The panel
 /// decides when to surface a recovered draft to the user.
 pub(super) struct LoadedConfig {
@@ -250,9 +247,32 @@ pub(super) struct LoadedConfig {
     pub(super) settings_recovery_failed: bool,
 }
 pub(super) fn load_config(dir: &Path) -> LoadedConfig {
-    let (settings, settings_error) = match Settings::load(&dir.join("ai-settings.json")) {
+    let config_path = dir.join(SETTINGS_FILE);
+    let (settings, settings_error) = match Settings::load(&config_path) {
         Ok(s) => (s, None),
         Err(e) => (Settings::default(), Some(format!("AI 配置读取失败：{e}"))),
+    };
+    let settings = if !config_path.exists() && settings_error.is_none() {
+        #[derive(Deserialize)]
+        struct LegacyPreferences {
+            system_prompt: Option<String>,
+            history_days: Option<u32>,
+        }
+        if let Ok(bytes) = fs::read(dir.join("ai-settings.json")) {
+            if let Ok(old) = serde_json::from_slice::<LegacyPreferences>(&bytes) {
+                Settings {
+                    system_prompt: old.system_prompt.unwrap_or_else(default_system_prompt),
+                    history_days: old.history_days.unwrap_or(30).clamp(1, MAX_HISTORY_DAYS),
+                    ..settings
+                }
+            } else {
+                settings
+            }
+        } else {
+            settings
+        }
+    } else {
+        settings
     };
     let mut settings_recovery_failed = false;
     let mut setting_draft = None;

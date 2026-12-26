@@ -5,7 +5,7 @@ impl TodoApp {
     pub(crate) fn agent_tool(&mut self, op: ToolOp) -> Result<serde_json::Value, String> {
         use serde_json::json;
         match op {
-            ToolOp::ApproveMcp { .. } => Ok(json!({"approved":true})),
+            ToolOp::ApproveNative { .. } => Ok(json!({"approved":true})),
             ToolOp::ListNotes { query } => self.notes.agent_list(&query),
             ToolOp::ReadNote { id } => self.notes.agent_read(id),
             ToolOp::WriteNote { id, title, body } => self.notes.agent_write(id, title, body),

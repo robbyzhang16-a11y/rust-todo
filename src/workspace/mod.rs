@@ -7,7 +7,6 @@ mod ui;
 
 use crate::{
     chat::ChatPanel,
-    extensions::ExtensionPanel,
     terminal::{detect_bash, TerminalPanel},
 };
 use config::GeneralSettings;
@@ -41,7 +40,6 @@ pub struct RightWorkspace {
     error: String,
     detected: String,
     expanded: bool,
-    extensions: Option<ExtensionPanel>,
     ai_extensions: bool,
     recovery_written: bool,
 }
@@ -60,7 +58,6 @@ impl RightWorkspace {
             config_path: path,
             error,
             detected: detect_bash().unwrap_or_default(),
-            extensions: Some(ExtensionPanel::load(dir.to_path_buf())),
             settings_visible: draft.is_some(),
             draft,
             ..Self::default()

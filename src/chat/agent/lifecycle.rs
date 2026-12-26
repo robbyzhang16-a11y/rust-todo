@@ -1,18 +1,16 @@
 //! GUI-side conversation lifecycle, tool trace bookkeeping, and interruption.
 use super::bridge::{ToolRequest, WorkerEvent};
-use super::worker::{build_user_prompt, safe_error};
+use super::worker::safe_error;
 use crate::chat::{
     abbrev,
     history::{append_marker, now_seconds, ChatLine, ChatLog, TaskCard, ToolTrace},
     ChatPanel,
 };
-use agentai::{Conversation, Message};
 use serde_json::Value;
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-const STEERING_INTERRUPTED: &str = "【收到新的用户消息，之前的生成已中断。已执行的操作不会撤销，继续前请核实当前状态，避免重复操作。】";
 const WORKER_INTERRUPTED: &str = "【AI 本次回复异常中断。外部操作可能已完成，继续前请核实。】";
 pub(in crate::chat) const UPDATE_INTERRUPTED: &str =
     "【自动更新：本次 AI 回复已中断。外部操作可能已完成，继续前请核实。】";
@@ -93,7 +91,7 @@ impl ChatPanel {
         &self.dir
     }
     pub(crate) fn diagnostic_key(&self) -> &str {
-        &self.settings.api_key
+        ""
     }
     pub fn queued_message_count(&self) -> usize {
         self.log.queued.len()
@@ -101,199 +99,26 @@ impl ChatPanel {
     pub fn has_pending_approval(&self) -> bool {
         !self.pending.is_empty()
     }
-    /// Snapshot only already-produced data, never execute recovered tools.
+    // UI cache contains only events already received. Codex owns native history.
     pub(in crate::chat) fn active_checkpoint(&self) -> ChatLog {
         let mut log = self.log.clone();
-        if let Some(progress) = &self.run_progress {
-            log.conversation.append_interrupted(progress);
-        }
-        if log.conversation.messages.len() == self.log.conversation.messages.len() {
-            if let Some(line) = log.lines.iter().rev().find(|l| l.role == "user") {
-                log.conversation
-                    .messages
-                    .push(Message::user(build_user_prompt(
-                        &line.text,
-                        &line.references,
-                    )));
-            }
-            if !self.streaming.is_empty() {
-                log.conversation
-                    .messages
-                    .push(Message::assistant(self.streaming.clone()));
-            }
-        }
-        let visible = self
-            .run_progress
-            .as_ref()
-            .map(|p| {
-                p.new_messages()
-                    .iter()
-                    .filter(|m| m.role == agentai::Role::Assistant)
-                    .filter_map(|m| m.text())
-                    .collect::<Vec<_>>()
-                    .join("")
-            })
-            .unwrap_or_default();
-        let text = if visible.len() > self.streaming.len() && visible.starts_with(&self.streaming) {
-            visible
-        } else {
-            self.streaming.clone()
-        };
-        if !text.is_empty() {
+        if !self.streaming.is_empty() {
             log.lines.push(ChatLine {
                 role: "assistant".into(),
-                text,
+                text: self.streaming.clone(),
                 references: vec![],
                 trace: None,
             });
         }
         log
     }
-    /// Stop active requests immediately and snapshot only the progress received.
-    pub(in crate::chat) fn interrupt_for_update(&mut self) {
-        if self.busy()
-            || self.run_progress.is_some()
-            || !self.streaming.is_empty()
-            || !self.pending.is_empty()
-            || !self.ready.is_empty()
-        {
-            let before = self.log.conversation.messages.len();
-            self.cancel_run();
-            let mut completed = false;
-            let mut done = false;
-            // The worker has already been asked to stop. Process what is
-            // available, never block on the network or unbounded producer.
-            for _ in 0..4096 {
-                let event = match self.rx.as_ref().map(|rx| rx.try_recv()) {
-                    Some(Ok(event)) => event,
-                    _ => break,
-                };
-                match event {
-                    WorkerEvent::Progress(progress) => self.run_progress = Some(progress),
-                    WorkerEvent::Text(text) => self.streaming.push_str(&text),
-                    WorkerEvent::ToolStarted {
-                        call_id,
-                        name,
-                        args,
-                    } => self.record_tool_start(call_id, name, args),
-                    WorkerEvent::ToolFinished {
-                        call_id,
-                        name,
-                        result,
-                        failed,
-                    } => self.record_tool_finish(call_id, name, result, failed),
-                    WorkerEvent::Request(req) => req.finish(Err("自动更新取消本次操作".into())),
-                    WorkerEvent::Done(conversation, answer, error) => {
-                        completed = error.is_none();
-                        done = true;
-                        self.finish_worker(conversation, answer, error);
-                        break;
-                    }
-                }
+    fn flush_text(&mut self, complete: Option<String>) {
+        let text = match complete {
+            Some(t) if !t.is_empty() => {
+                self.streaming.clear();
+                t
             }
-            // No worker owns the saved files. Drop the old receive channel so
-            // pending/future tool requests can no longer reach the GUI.
-            self.rx = None;
-            self.cancel = None;
-            for req in self.pending.drain(..).chain(self.ready.drain(..)) {
-                req.finish(Err("自动更新取消本次操作".into()));
-            }
-            if !completed {
-                if !done {
-                    let mut visible = std::mem::take(&mut self.streaming);
-                    if let Some(progress) = self.run_progress.take() {
-                        let recovered = progress
-                            .new_messages()
-                            .into_iter()
-                            .filter(|m| m.role == agentai::Role::Assistant)
-                            .filter_map(|m| m.text())
-                            .collect::<Vec<_>>()
-                            .join("");
-                        if recovered.len() > visible.len() && recovered.starts_with(&visible) {
-                            visible = recovered;
-                        }
-                        self.log.conversation.append_interrupted(&progress);
-                    }
-                    if !visible.is_empty() {
-                        self.log.lines.push(ChatLine {
-                            role: "assistant".into(),
-                            text: visible,
-                            references: vec![],
-                            trace: None,
-                        });
-                    }
-                    self.mark_running_tools_interrupted();
-                }
-                // The initial network connection may be cancelled before a
-                // RunProgress exists. Recover the user prompt and visible text
-                // as text-only messages rather than fabricating tool calls.
-                if self.log.conversation.messages.len() == before {
-                    if let Some(line) = self.log.lines.iter().rev().find(|l| l.role == "user") {
-                        self.log
-                            .conversation
-                            .messages
-                            .push(Message::user(build_user_prompt(
-                                &line.text,
-                                &line.references,
-                            )));
-                    }
-                    if self.log.lines.last().is_some_and(|l| l.role == "assistant") {
-                        self.log.conversation.messages.push(Message::assistant(
-                            self.log.lines.last().unwrap().text.clone(),
-                        ));
-                    }
-                }
-                self.log.lines.push(ChatLine {
-                    role: "assistant".into(),
-                    text: UPDATE_INTERRUPTED.into(),
-                    references: vec![],
-                    trace: None,
-                });
-                self.log
-                    .conversation
-                    .messages
-                    .push(Message::assistant(UPDATE_INTERRUPTED));
-                self.last_activity = now_seconds();
-            }
-            self.run_progress = None;
-            self.log.in_flight = false;
-            self.run_ctx = None;
-            self.stopping = false;
-            self.status.clear();
-            self.streaming.clear();
-        }
-    }
-    fn mark_running_tools_interrupted(&mut self) {
-        for line in self
-            .log
-            .lines
-            .iter_mut()
-            .rev()
-            .take_while(|line| line.role != "user")
-        {
-            if let Some(trace) = line.trace.as_mut() {
-                if trace.state == "running" {
-                    trace.state = "cancelled".into();
-                    line.text = format!("{} · 已中断", tool_name(&trace.name));
-                }
-            }
-        }
-    }
-    fn finish_worker(
-        &mut self,
-        mut conversation: Conversation,
-        answer: Option<String>,
-        error: Option<String>,
-    ) {
-        if error.is_some() && conversation.messages.len() == self.log.conversation.messages.len() {
-            if let Some(progress) = &self.run_progress {
-                conversation.append_interrupted(progress);
-            }
-        }
-        let text = if self.streaming.is_empty() {
-            answer.unwrap_or_default()
-        } else {
-            std::mem::take(&mut self.streaming)
+            _ => std::mem::take(&mut self.streaming),
         };
         if !text.is_empty() {
             self.log.lines.push(ChatLine {
@@ -304,37 +129,159 @@ impl ChatPanel {
             });
             self.last_activity = now_seconds();
         }
-        self.mark_running_tools_interrupted();
-        // A failure or cancellation before streaming establishes progress
-        // may otherwise leave a visible user turn absent from the transcript.
-        if conversation.messages.len() == self.log.conversation.messages.len() {
-            if let Some(line) = self.log.lines.iter().rev().find(|l| l.role == "user") {
-                conversation.messages.push(Message::user(build_user_prompt(
-                    &line.text,
-                    &line.references,
-                )));
-                if let Some(assistant) = self.log.lines.last().filter(|l| l.role == "assistant") {
-                    conversation
-                        .messages
-                        .push(Message::assistant(assistant.text.clone()));
-                }
-            }
+    }
+    pub(in crate::chat) fn interrupt_for_update(&mut self) {
+        if !self.busy()
+            && self.streaming.is_empty()
+            && self.pending.is_empty()
+            && self.ready.is_empty()
+        {
+            return;
         }
-        self.log.conversation = conversation;
+        self.cancel_run();
+        let mut completed = false;
+        for _ in 0..4096 {
+            let event = match self.rx.as_ref().map(|r| r.try_recv()) {
+                Some(Ok(e)) => e,
+                _ => break,
+            };
+            if let WorkerEvent::Done(error) = event {
+                completed = error.is_none();
+                self.finish_worker(error);
+                break;
+            }
+            self.apply_event(event, true);
+        }
+        self.flush_text(None);
+        self.mark_running_tools_interrupted();
+        self.return_queued_to_draft();
+        if !completed {
+            append_marker(&mut self.log, UPDATE_INTERRUPTED);
+            self.last_activity = now_seconds();
+        }
         self.log.in_flight = false;
         self.rx = None;
         self.cancel = None;
-        self.run_progress = None;
+        self.steer_tx = None;
+        self.run_ctx = None;
         self.stopping = false;
-        self.pending.clear();
-        self.ready.clear();
         self.status.clear();
-        self.message = error
-            .map(|e| safe_error(e, &self.settings.api_key))
-            .unwrap_or_default();
+    }
+    fn mark_running_tools_interrupted(&mut self) {
+        for line in self.log.lines.iter_mut().rev() {
+            if let Some(trace) = line.trace.as_mut() {
+                if trace.state == "running" {
+                    trace.state = "cancelled".into();
+                    line.text = format!("{} · 已中断", tool_name(&trace.name));
+                }
+            }
+        }
+    }
+    fn finish_worker(&mut self, error: Option<String>) {
+        self.flush_text(None);
+        self.mark_running_tools_interrupted();
+        self.log.in_flight = false;
+        self.rx = None;
+        self.cancel = None;
+        self.steer_tx = None;
+        self.stopping = false;
+        for req in self.pending.drain(..).chain(self.ready.drain(..)) {
+            req.finish(Err("Codex 已结束本轮".into()));
+        }
+        self.status.clear();
+        self.message = error.map(safe_error).unwrap_or_default();
+        self.return_queued_to_draft();
     }
     pub fn take_ready(&mut self) -> Vec<ToolRequest> {
         std::mem::take(&mut self.ready)
+    }
+    fn apply_event(&mut self, event: WorkerEvent, updating: bool) -> bool {
+        match event {
+            WorkerEvent::ThreadReady { id, model, ack } => {
+                self.log.native_thread = Some(id);
+                self.log.fork_before = None;
+                self.log.model = model;
+                let saved = self.save_log();
+                let _ = ack.send(saved && !updating && !self.stopping);
+                true
+            }
+            WorkerEvent::TurnStarted(id) => {
+                if let Some(i) = self.log.lines.iter().rposition(|l| l.role == "user") {
+                    self.log.turn_ids.insert(i, id);
+                }
+                self.status = "Codex 正在运行…".into();
+                true
+            }
+            WorkerEvent::Steered => {
+                if !self.log.queued.is_empty() {
+                    let d = self.log.queued.remove(0);
+                    self.log.lines.push(ChatLine {
+                        role: "user".into(),
+                        text: d.input,
+                        references: d.references,
+                        trace: None,
+                    });
+                    self.last_activity = now_seconds();
+                }
+                true
+            }
+            WorkerEvent::Text(t) => {
+                self.streaming.push_str(&t);
+                self.checkpoint_dirty = true;
+                if !self.stopping {
+                    self.status = "正在生成…".into();
+                }
+                false
+            }
+            WorkerEvent::TextComplete(text) => {
+                self.flush_text(Some(text));
+                true
+            }
+            WorkerEvent::ToolStarted {
+                call_id,
+                name,
+                args,
+            } => {
+                self.record_tool_start(call_id, name, args);
+                true
+            }
+            WorkerEvent::ToolFinished {
+                call_id,
+                name,
+                result,
+                failed,
+            } => {
+                self.record_tool_finish(call_id, name, result, failed);
+                true
+            }
+            WorkerEvent::Request(req) => {
+                if updating || self.stopping {
+                    req.finish(Err("用户取消".into()));
+                } else if !self.save_log() {
+                    req.finish(Err("无法保存会话检查点，操作已取消".into()));
+                } else if req.op.requires_approval(self.settings.full_access) {
+                    self.pending.push_back(req);
+                    self.status = "等待确认操作".into();
+                    self.visible = true;
+                } else {
+                    self.ready.push(req);
+                }
+                true
+            }
+            WorkerEvent::Done(error) => {
+                if let Some(e) = error.as_ref().filter(|e| e.as_str() != "已停止") {
+                    crate::diagnostics::record_error(&self.dir, "Codex 执行", e, &[]);
+                }
+                let failed = error.is_some();
+                self.finish_worker(error);
+                if failed {
+                    append_marker(&mut self.log, WORKER_INTERRUPTED);
+                }
+                self.run_ctx = None;
+                self.save_log();
+                true
+            }
+        }
     }
     pub fn poll(&mut self) {
         self.poll_startup();
@@ -347,61 +294,16 @@ impl ChatPanel {
         }
         let mut checkpoint = false;
         for _ in 0..256 {
-            let event = match self.rx.as_ref().map(|rx| rx.try_recv()) {
+            let event = match self.rx.as_ref().map(|r| r.try_recv()) {
                 Some(Ok(e)) => e,
-                Some(Err(mpsc::TryRecvError::Empty)) | None => break,
                 Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                    let history = self.log.conversation.clone();
-                    self.handle_worker_end(history, None, Some("AI 工作线程连接意外结束".into()));
-                    break;
+                    WorkerEvent::Done(Some("Codex 工作线程连接意外结束".into()))
                 }
+                _ => break,
             };
-            match event {
-                WorkerEvent::Progress(progress) => {
-                    self.run_progress = Some(progress);
-                    checkpoint = true;
-                }
-                WorkerEvent::Text(t) => {
-                    self.streaming.push_str(&t);
-                    self.checkpoint_dirty = true;
-                    if !self.stopping {
-                        self.status = "正在生成…".into();
-                    }
-                }
-                WorkerEvent::ToolStarted {
-                    call_id,
-                    name,
-                    args,
-                } => {
-                    self.record_tool_start(call_id, name, args);
-                    checkpoint = true;
-                }
-                WorkerEvent::ToolFinished {
-                    call_id,
-                    name,
-                    result,
-                    failed,
-                } => {
-                    self.record_tool_finish(call_id, name, result, failed);
-                    checkpoint = true;
-                }
-                WorkerEvent::Request(req) => {
-                    if self.stopping {
-                        req.finish(Err("用户取消".into()));
-                    } else if !self.save_log() {
-                        req.finish(Err("无法保存工具执行前的会话检查点，操作已取消".into()));
-                    } else if req.op.requires_approval(self.settings.full_access) {
-                        self.pending.push_back(req);
-                        self.status = "等待确认操作".into();
-                        self.visible = true;
-                    } else {
-                        self.ready.push(req);
-                    }
-                }
-                WorkerEvent::Done(conversation, answer, error) => {
-                    self.handle_worker_end(conversation, answer, error);
-                    break;
-                }
+            checkpoint |= self.apply_event(event, false);
+            if !self.busy() {
+                break;
             }
         }
         if self.busy() {
@@ -418,39 +320,6 @@ impl ChatPanel {
             if let Some(ctx) = &self.run_ctx {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
-        }
-    }
-    fn handle_worker_end(
-        &mut self,
-        conversation: Conversation,
-        answer: Option<String>,
-        error: Option<String>,
-    ) {
-        let steering = self.steering && !self.log.queued.is_empty();
-        let failed = error.is_some();
-        if let Some(e) = error.as_ref().filter(|e| e.as_str() != "已停止") {
-            crate::diagnostics::record_error(&self.dir, "AI 生成", e, &[&self.settings.api_key]);
-        }
-        self.finish_worker(conversation, answer, error);
-        self.steering = false;
-        if failed {
-            append_marker(
-                &mut self.log,
-                if steering {
-                    STEERING_INTERRUPTED
-                } else {
-                    WORKER_INTERRUPTED
-                },
-            );
-        }
-        if steering {
-            // The latest explicit message is evaluated now, rather than
-            // waiting until the original task completes.
-            self.resume_steering();
-        } else {
-            self.return_queued_to_draft();
-            self.run_ctx = None;
-            self.save_log();
         }
     }
     pub fn take_open_task(&mut self) -> Option<u64> {
@@ -493,12 +362,7 @@ impl ChatPanel {
             // full result objects, rows or successful tool payloads.
             let cause = tool_failure_cause(&result);
             let detail = format!("工具 {} 返回失败：{}", tool_name(&name), cause);
-            crate::diagnostics::record_error(
-                &self.dir,
-                "AI 工具调用",
-                &detail,
-                &[&self.settings.api_key],
-            );
+            crate::diagnostics::record_error(&self.dir, "AI 工具调用", &detail, &[]);
         }
         let ending = if failed { "未完成" } else { "已完成" };
         self.status = format!("{} · {ending}", tool_name(&name));
@@ -555,7 +419,3 @@ impl ChatPanel {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "lifecycle_tests.rs"]
-mod tests;

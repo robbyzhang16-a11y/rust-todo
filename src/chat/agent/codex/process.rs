@@ -3,9 +3,9 @@ use std::{
     io,
     process::{Child, Command, Stdio},
 };
-pub(super) const WORKER_FLAG: &str = "--mcp-worker";
-pub(super) const PORT_ENV: &str = "RUST_TODO_PRIVATE_WORKER_PORT";
-pub(super) const TOKEN_ENV: &str = "RUST_TODO_PRIVATE_WORKER_TOKEN";
+pub(super) const WORKER_FLAG: &str = "--codex-bridge";
+pub(super) const PORT_ENV: &str = "RUST_TODO_CODEX_BRIDGE_PORT";
+pub(super) const TOKEN_ENV: &str = "RUST_TODO_CODEX_BRIDGE_TOKEN";
 
 pub(super) struct WorkerProcess {
     child: Child,
@@ -25,7 +25,7 @@ impl WorkerProcess {
         command.args([
             "--ignored",
             "--exact",
-            "extensions::isolation::tests::isolated_worker_entrypoint",
+            "chat::agent::codex::tests::bridge_entrypoint",
             "--nocapture",
         ]);
         command
@@ -45,7 +45,7 @@ impl WorkerProcess {
             command.process_group(0);
         }
         // Worker performs no external I/O until it receives our authenticated
-        // Open request. Assign the whole process tree to our Job before that.
+        // start request. Assign the whole process tree to our Job before that.
         #[cfg(windows)]
         let job = Job::new()?;
         let child = command.spawn()?;

@@ -1,15 +1,13 @@
-//! AI runtime facade: tool bridge, isolated worker and UI-thread lifecycle.
+//! Native Codex CLI adapter and GUI lifecycle.
 mod bridge;
+mod codex;
 mod dispatch;
 mod lifecycle;
 mod worker;
-#[cfg(test)]
-pub(super) use bridge::Bridge;
 pub(super) use bridge::WorkerEvent;
 pub use bridge::{ToolOp, ToolRequest};
+pub(crate) use codex::handle_command_line;
 pub(super) use lifecycle::tool_name;
 #[cfg(test)]
 pub(super) use lifecycle::UPDATE_INTERRUPTED;
 pub(super) use worker::build_user_prompt;
-#[cfg(test)]
-pub(super) use worker::{run_agent, safe_error};

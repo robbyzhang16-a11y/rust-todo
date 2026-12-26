@@ -4,7 +4,6 @@ use super::{
     storage::{atomic_json, remove_if_present},
     ChatPanel,
 };
-use agentai::Conversation;
 use egui_commonmark::CommonMarkCache;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -60,7 +59,15 @@ pub(super) struct TaskCard {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct ChatLog {
-    pub(super) conversation: Conversation,
+    // Retain legacy AgentAI data as opaque archival JSON. Never send it to Codex.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub(super) conversation: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) native_thread: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) turn_ids: std::collections::BTreeMap<usize, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fork_before: Option<String>,
     pub(super) lines: Vec<ChatLine>,
     #[serde(default)]
     pub(super) endpoint: String,
@@ -71,6 +78,14 @@ pub(super) struct ChatLog {
     pub(super) in_flight: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) queued: Vec<SessionDraft>,
+}
+impl ChatLog {
+    pub(super) fn has_native_or_legacy(&self) -> bool {
+        self.native_thread.is_some() || !self.conversation.is_null()
+    }
+    pub(super) fn is_legacy(&self) -> bool {
+        self.native_thread.is_none() && !self.conversation.is_null()
+    }
 }
 fn is_false(v: &bool) -> bool {
     !*v
@@ -84,9 +99,6 @@ pub(super) fn append_marker(log: &mut ChatLog, text: &str) {
         references: vec![],
         trace: None,
     });
-    log.conversation
-        .messages
-        .push(agentai::Message::assistant(text));
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -449,12 +461,7 @@ impl ChatPanel {
             }
             Err(e) => {
                 self.log_save_failed = true;
-                crate::diagnostics::record_error(
-                    &self.dir,
-                    "AI 会话保存",
-                    &e,
-                    &[&self.settings.api_key],
-                );
+                crate::diagnostics::record_error(&self.dir, "AI 会话保存", &e, &[]);
                 self.message = format!("会话保存失败：{e}");
                 false
             }
@@ -500,7 +507,7 @@ impl ChatPanel {
         }
         // An entirely empty conversation is already new; avoid meaningless history.
         if self.log.lines.is_empty()
-            && self.log.conversation.messages.is_empty()
+            && !self.log.has_native_or_legacy()
             && self.input.is_empty()
             && self.references.is_empty()
         {
@@ -519,7 +526,7 @@ impl ChatPanel {
         self.next_id = next;
         self.activate(new);
     }
-    fn activate(&mut self, chosen: ChatSession) {
+    pub(super) fn activate(&mut self, chosen: ChatSession) {
         self.startup_send = None;
         self.untouched_startup = false;
         self.recall.restore(&mut self.input);
@@ -534,7 +541,7 @@ impl ChatPanel {
             references: std::mem::take(&mut self.references),
         };
         if !old.log.lines.is_empty()
-            || !old.log.conversation.messages.is_empty()
+            || old.log.has_native_or_legacy()
             || !draft.input.is_empty()
             || !draft.references.is_empty()
         {

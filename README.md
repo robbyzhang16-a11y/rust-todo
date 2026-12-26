@@ -187,3 +187,14 @@ GitHub Actions 在 Windows runner 上运行 Rust 测试、构建 x64 程序、�
 ## v1.6.5
 
 - Project 树右键新增「复制文本」，将该节点与全部下级节点的路径及原始键值复制到系统剪贴板；默认仅复制节点自身键值，开启「显示继承属性」后包含有效继承键值。折叠的子节点同样复制，不影响原有「复制节点」和 Ctrl+C / Ctrl+V 功能。复制文本可能包含敏感值，请按需粘贴。
+
+## v1.7.0 — Codex CLI
+
+- 移除 AgentAI、直接模型请求及自研 MCP/Skill 执行层。Chat 通过本机 `codex app-server --listen stdio://` 的原生 JSON-RPC 协议与 Codex 通信。模型、认证、Agent 执行、Skill、MCP、上下文和工具调用由 Codex 自己管理。
+- 设置 → AI：Codex CLI 可执行文件路径（留空自动检测）、可选模型覆盖、额外系统指令、权限模式和本地会话索引保留天数。不读取原有 API Key，也不改写 Codex 配置。若未检测到 CLI，请安装或选择本机原生 `codex.exe`（支持 app-server + 动态工具的版本）。
+- Codex 的 Shell 权限比旧 Full Access 更广，升级默认使用确认模式；确认勾选新版 Full Access 才会启用 Codex danger-full-access。应用数据写入在确认模式下仍须批准，Codex 原生命令及文件修改审批显示在 Chat。
+- Todo、Note、Project 通过十个 Codex 动态工具提供读写数据，原有模块及本地存储不变。Bash 独立标签仍供用户手动使用。
+- 启动显示空白对话；发送时启动隔离的 Codex CLI，后续用原生 thread ID 恢复对话。运行中可使用 turn/steer 追加消息，Stop 使用 turn/interrupt。编辑已完成且有独立 turn ID 的消息通过 thread/fork 分支，原会话仍可查看。历史 AgentAI 会话仅供查看，不会自动发送至 Codex。
+- 历史缓存和草稿继续保存在 ai-chat.json；新增 codex-settings.json，旧 ai-settings.json 保留且不读取原密钥。保留天数仅清理本应用会话索引，不删除 Codex 全局历史。Codex 本身也会保存会话；外部工具与模型遵循本机配置。
+- Codex app-server 的 stdio 由单独的隐藏代理进程处理，主程序只使用认证本地 IPC，不接触子进程 Windows 管道，避免旧版的管道快速失败直接带崩 GUI。失败后不自动重放操作。
+- 初次迁移后旧历史不能作为 Codex 原生 thread 恢复；旧会话可继续查看、复制。自定义模型服务应在本机 Codex 配置中设置。

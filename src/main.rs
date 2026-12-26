@@ -2,7 +2,6 @@
 mod app;
 mod chat;
 mod diagnostics;
-mod extensions;
 mod notes;
 mod project;
 mod storage;
@@ -46,7 +45,7 @@ fn window_options() -> eframe::NativeOptions {
     }
 }
 fn main() -> eframe::Result<()> {
-    if extensions::handle_command_line() || updater::handle_command_line() {
+    if chat::handle_command_line() || updater::handle_command_line() {
         return Ok(());
     }
     let _instance_lock = match lock_instance(&data_path()) {

@@ -13,7 +13,11 @@ impl ChatPanel {
         // Allocate the bottom dock first; history scrolls without moving the controls.
         egui::TopBottomPanel::bottom("chat-composer")
             .resizable(false)
-            .frame(Frame::new().fill(Color32::WHITE).inner_margin(egui::Margin::symmetric(0, 4)))
+            .frame(
+                Frame::new()
+                    .fill(Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(0, 4)),
+            )
             .show_inside(ui, |ui| {
                 chat_column(ui, |ui| {
                     self.show_approval(ui);
@@ -21,11 +25,15 @@ impl ChatPanel {
                     if self.history_loading() {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(RichText::new(if self.startup_send.is_some() {
-                                "历史加载完成后发送；修改输入将取消排队"
-                            } else {
-                                "后台读取历史会话，可以先输入消息"
-                            }).size(11.).color(MUTED));
+                            ui.label(
+                                RichText::new(if self.startup_send.is_some() {
+                                    "历史加载完成后发送；修改输入将取消排队"
+                                } else {
+                                    "后台读取历史会话，可以先输入消息"
+                                })
+                                .size(11.)
+                                .color(MUTED),
+                            );
                         });
                     }
                     let busy = self.busy();
@@ -33,11 +41,19 @@ impl ChatPanel {
                         ui.horizontal_wrapped(|ui| {
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.), Sense::hover());
                             ui.painter().circle_filled(r.center(), 3., BLUE);
-                            let status = if self.status.is_empty() { "正在生成…" } else { &self.status };
+                            let status = if self.status.is_empty() {
+                                "正在生成…"
+                            } else {
+                                &self.status
+                            };
                             ui.label(RichText::new(status).size(11.5).color(MUTED));
                             let queued = self.queued_message_count();
                             if queued > 0 {
-                                ui.label(RichText::new(format!("{queued} 条追加消息")).size(11.).color(BLUE));
+                                ui.label(
+                                    RichText::new(format!("{queued} 条追加消息"))
+                                        .size(11.)
+                                        .color(BLUE),
+                                );
                             }
                         });
                         ui.add_space(2.);
@@ -56,9 +72,23 @@ impl ChatPanel {
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
                                     let messages = self.recalled_messages();
-                                    recall_input(ui, &mut self.input, &mut self.recall, &messages, self.input_ime);
-                                    chat_input(ui, &mut self.input, true, &mut self.input_ime, &mut self.focus_input, !self.references.is_empty())
-                                }).inner;
+                                    recall_input(
+                                        ui,
+                                        &mut self.input,
+                                        &mut self.recall,
+                                        &messages,
+                                        self.input_ime,
+                                    );
+                                    chat_input(
+                                        ui,
+                                        &mut self.input,
+                                        true,
+                                        &mut self.input_ime,
+                                        &mut self.focus_input,
+                                        !self.references.is_empty(),
+                                    )
+                                })
+                                .inner;
                             ui.add_space(2.);
                             ui.separator();
                             let mut send = false;
@@ -66,27 +96,80 @@ impl ChatPanel {
                                 ui.spacing_mut().item_spacing.x = 4.;
                                 let buttons_width = if busy { 62. } else { 30. };
                                 let width = (ui.available_width() - buttons_width - 4.).max(40.);
-                                ui.allocate_ui_with_layout(Vec2::new(width, 28.), Layout::left_to_right(Align::Center), |ui| {
-                                    ui.set_width(width);
-                                    let model = if self.settings.model.trim().is_empty() { "未配置模型" } else { &self.settings.model };
-                                    let permission = if self.settings.full_access { "Full Access" } else { "确认模式" };
-                                    let permission_width = ui.painter().layout_no_wrap(permission.into(), egui::FontId::proportional(11.), MUTED).size().x;
-                                    let model_width = (ui.available_width() - permission_width - 7.).max(18.).min(210.);
-                                    let label = ui.add_sized(Vec2::new(model_width, 20.), egui::Label::new(RichText::new(model).size(11.5).color(MUTED)).truncate().sense(Sense::click()))
-                                        .on_hover_text(format!("{model} · 统一设置"));
-                                    if label.clicked() && !busy { self.settings_request = true; }
-                                    ui.label(RichText::new(permission).size(11.).color(MUTED))
-                                        .on_hover_text("适用于 Todo / Note / Project 和已启用的 MCP 工具；可在统一设置修改");
-                                });
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(width, 28.),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_width(width);
+                                        let model = if !self.log.model.is_empty()
+                                            && self.log.native_thread.is_some()
+                                        {
+                                            &self.log.model
+                                        } else if self.settings.model.trim().is_empty() {
+                                            "Codex · 默认模型"
+                                        } else {
+                                            &self.settings.model
+                                        };
+                                        let permission = if self.settings.full_access {
+                                            "Full Access"
+                                        } else {
+                                            "确认模式"
+                                        };
+                                        let permission_width = ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                permission.into(),
+                                                egui::FontId::proportional(11.),
+                                                MUTED,
+                                            )
+                                            .size()
+                                            .x;
+                                        let model_width =
+                                            (ui.available_width() - permission_width - 7.)
+                                                .max(18.)
+                                                .min(210.);
+                                        let label = ui
+                                            .add_sized(
+                                                Vec2::new(model_width, 20.),
+                                                egui::Label::new(
+                                                    RichText::new(model).size(11.5).color(MUTED),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_text(format!("{model} · 统一设置"));
+                                        if label.clicked() && !busy {
+                                            self.settings_request = true;
+                                        }
+                                        ui.label(RichText::new(permission).size(11.).color(MUTED))
+                                            .on_hover_text(
+                                                "Codex 沙箱、审批和应用工具权限；可在统一设置修改",
+                                            );
+                                    },
+                                );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let can_send = !self.input.trim().is_empty() || !self.references.is_empty();
-                                    send = chat_icon(ui, Icon::Send, can_send, if busy { "追加消息（Enter）" } else { "发送（Enter）" }).clicked();
-                                    if busy && chat_icon(ui, Icon::Stop, true, "停止生成").clicked() {
+                                    let can_send = !self.input.trim().is_empty()
+                                        || !self.references.is_empty();
+                                    send = chat_icon(
+                                        ui,
+                                        Icon::Send,
+                                        can_send,
+                                        if busy {
+                                            "追加消息（Enter）"
+                                        } else {
+                                            "发送（Enter）"
+                                        },
+                                    )
+                                    .clicked();
+                                    if busy && chat_icon(ui, Icon::Stop, true, "停止生成").clicked()
+                                    {
                                         self.cancel_run();
                                     }
                                 });
                             });
-                            if send || send_key { self.send(ctx); }
+                            if send || send_key {
+                                self.send(ctx);
+                            }
                         });
                 });
             });

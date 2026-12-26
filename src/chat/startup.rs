@@ -139,7 +139,7 @@ impl ChatPanel {
                 &self.dir,
                 "AI 会话读取",
                 "会话文件无法解析；原文件已保留",
-                &[&self.settings.api_key],
+                &[],
             );
             return true;
         }
@@ -149,7 +149,7 @@ impl ChatPanel {
 
         let old_has_draft = loaded.current.has_content();
         let old_has_content = !loaded.active.log.lines.is_empty()
-            || !loaded.active.log.conversation.messages.is_empty()
+            || loaded.active.log.has_native_or_legacy()
             || old_has_draft;
         if old_has_content {
             if old_has_draft {
@@ -189,7 +189,7 @@ impl ChatPanel {
         self.untouched_startup
             && !self.current_composer_dirty()
             && self.log.lines.is_empty()
-            && self.log.conversation.messages.is_empty()
+            && !self.log.has_native_or_legacy()
             && !self.log.in_flight
             && self.log.queued.is_empty()
     }
@@ -298,7 +298,7 @@ mod tests {
         finish_loading(&mut panel);
         assert_eq!(panel.active_id, 8);
         assert_eq!(panel.next_id, 9);
-        assert!(panel.log.lines.is_empty() && panel.log.conversation.messages.is_empty());
+        assert!(panel.log.lines.is_empty() && !panel.log.has_native_or_legacy());
         assert!(panel.input.is_empty() && !panel.busy());
         assert_eq!(panel.sessions.len(), 1);
         assert_eq!(panel.sessions[0].id, 7);
@@ -378,8 +378,13 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             let mut panel = ChatPanel::fresh_startup(d.path().to_owned(), rx);
             let ctx = Context::default();
-            // A deliberately missing model proves that dispatch happened,
+            // A deliberately missing executable proves that dispatch happened,
             // without making a network request or consuming any API quota.
+            panel.settings.codex_path = d
+                .path()
+                .join("missing-codex.exe")
+                .to_string_lossy()
+                .into_owned();
             panel.input = "早期输入".into();
             panel.send(&ctx);
             assert!(panel.startup_send.is_some());

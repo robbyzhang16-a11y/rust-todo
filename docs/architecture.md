@@ -11,8 +11,8 @@
 | src/todo/ | Task 与状态模型、编辑草稿、任务业务服务、JSON 存储、任务工具适配器、列表/详情/日期选择 UI |
 | src/notes/ | 笔记模型、选区、文件存储、工作区控制器、标签与正文 UI |
 | src/project/ | 多级项目注册表模型、继承/复制/粘贴、文件及恢复存储、AI 上下文及工具、树/属性/对话框 UI |
-| src/chat/ | AI 会话控制器、Responses/AgentAI 工具与运行时、历史和草稿、配置与 DPAPI、聊天 UI 与 Markdown |
-| src/extensions/ | 本机 Codex MCP/Skill 配置、连接生命周期、技能发现、安全输出和设置 UI |
+| src/chat/ | Codex CLI 客户端、原生 thread/turn 事件、业务动态工具、会话索引和草稿、聊天 UI 与 Markdown |
+| src/chat/agent/codex/ | Codex app-server JSON-RPC 适配、独立 stdio 转发进程、进程树清理 |
 | src/terminal/ | Shell 查找与命令编码、原生 PTY/ConPTY、控制器、Bash UI |
 | src/workspace/ | 右侧 AI/Bash 工作区与主窗口设置、通用配置存储 |
 | src/updater/ | 版本状态机、GitHub 下载与 SHA-256 校验、Windows 安装/回滚/重启助手 |
@@ -26,12 +26,12 @@
 - App 是协调者：TodoApp 持有 TodoWorkspace、NoteWorkspace、ProjectPanel、ChatPanel、RightWorkspace 和 UpdateUi，应用层不再直接拥有 Todo 的任务数据库、草稿和筛选字段。
 - 领域模型与数据校验不依赖 egui、网络或 AI 服务。存储实现负责文件读取、校验、原子写入。
 - UI 根据功能控制器状态显示，通过业务操作修改模型；不绕开存储和校验直接写文件。
-- AI 工具经 app/agent.rs 路由至对应功能的工具适配器；Chat 管理会话，MCP/Skill 通过 extensions API 执行。Bash 独立于 AI 工具。
+- AI 工具经 app/agent.rs 路由至对应功能的工具适配器；Chat 管理本地索引，Codex CLI 负责模型、会话、MCP/Skill 和 Agent 执行；Bash 标签始终独立。
 - 自动升级由 app/lifecycle.rs 协调各模块保存及中断会话，再调用 updater；Updater 不读取任务/笔记/项目内容。
 
 ## 兼容与验证
 
-- 保留原有 tasks.json、notes.json、projects.json、ai-chat.json、ai-settings.json、settings.json 和升级草稿文件格式；不迁移或重写已有数据。
+- 保留原有 tasks.json、notes.json、projects.json、ai-chat.json、ai-settings.json、settings.json。新配置 codex-settings.json；旧模型配置原文件不覆盖，旧历史保留为查看记录。
 - 已有测试保留，包括界面实际渲染、项目复制继承、笔记选区、AI 工具及历史、MCP 权限、Bash 与自动升级。
 - 使用 cargo fmt --all -- --check 检查统一格式、cargo test --locked 执行回归；GitHub Windows CI 额外构建安装包、运行 Windows 平台测试，并验证从 v1.5.0 覆盖升级和数据保留。
 
@@ -57,3 +57,9 @@
 
 - Chat 首次打开时优先显示可编辑的空白新对话；历史数据加载和会话恢复与主窗口绘制解耦。旧会话以及草稿仍按原规则保留，不再自动渲染旧会话长内容。
 - MCP 工具运行移到独立的本地工作进程。主进程保留权限决策及会话状态，通过受限本地 IPC 获取工具结果；工作进程故障不应直接终止主 GUI。异常调用状态不明时返回错误而不是自动重放。
+
+## v1.7.0 Codex 执行边界
+
+Rust Todo 不包含 AgentAI 或模型 SDK，也不管理 MCP/Skill。每个运行回合由本机 Codex app-server 执行，客户端发出 initialize、thread/start 或 thread/resume（修订使用 thread/fork）、turn/start、turn/steer、turn/interrupt；读取 item/agentMessage/delta、item/started/completed、turn/completed 等原生事件。动态业务工具仅通过应用现有服务读写数据，应用不会自行驱动模型迭代。
+
+IPC 代理独立于 GUI 进程，使用随机认证令牌、仅本机 TCP、有界 JSON 行、Windows Job Object 和隐藏启动。Native thread ID 在发送提示词前持久化，失败不重放操作。

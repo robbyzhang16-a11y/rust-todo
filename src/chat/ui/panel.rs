@@ -2,7 +2,7 @@
 use super::widgets::{chat_icon, Icon};
 use crate::chat::{
     abbrev,
-    config::{default_system_prompt, MAX_HISTORY_DAYS},
+    config::{default_system_prompt, detect_codex, MAX_HISTORY_DAYS, SETTINGS_FILE},
     history::{now_seconds, session_date, session_title},
     ChatPanel,
 };
@@ -141,10 +141,10 @@ impl ChatPanel {
             if self.message.trim().is_empty() {
                 "暂无错误日志。".to_owned()
             } else {
-                crate::diagnostics::redact(&self.message, &[self.settings.api_key.as_str()])
+                crate::diagnostics::redact(&self.message, &[])
             }
         } else {
-            crate::diagnostics::redact(&log, &[self.settings.api_key.as_str()])
+            crate::diagnostics::redact(&log, &[])
         };
         ctx.copy_text(text);
         let until = ctx.input(|i| i.time) + 2.;
@@ -161,25 +161,35 @@ impl ChatPanel {
             return false;
         }
         let draft = self.setting_draft.as_mut().unwrap();
-        ui.label("Base URL（OpenAI Responses API）");
-        ui.add(TextEdit::singleline(&mut draft.base_url).desired_width(f32::INFINITY));
-        ui.label("API Key");
+        ui.label("Codex CLI 路径（留空自动检测）");
         ui.add(
-            TextEdit::singleline(&mut draft.api_key)
-                .password(true)
-                .desired_width(f32::INFINITY),
-        );
-        ui.label("Model");
-        ui.add(
-            TextEdit::singleline(&mut draft.model)
+            TextEdit::singleline(&mut draft.codex_path)
                 .desired_width(f32::INFINITY)
-                .hint_text("填写支持 Responses API 的模型"),
+                .hint_text("本机 codex.exe"),
         );
+        if ui.button("自动查找").clicked() {
+            draft.codex_path.clear();
+        }
+        if let Some(path) = detect_codex() {
+            ui.label(
+                RichText::new(format!("检测到 {}", path.display()))
+                    .size(11.)
+                    .color(MUTED),
+            );
+        } else {
+            ui.label(
+                RichText::new("未自动检测到 Codex CLI，可手动填写路径")
+                    .size(11.)
+                    .color(MUTED),
+            );
+        }
+        ui.label("模型（可选，留空使用本机 Codex 配置）");
+        ui.add(TextEdit::singleline(&mut draft.model).desired_width(f32::INFINITY));
         ui.checkbox(
             &mut draft.full_access,
-            "Full Access（默认开启，Todo / Note / Project 写入及已启用 MCP 调用无需确认）",
+            "Full Access（Codex 可执行本机命令和修改文件，不逐次确认）",
         );
-        ui.label(RichText::new("关闭后任务／笔记／项目写入及外部 MCP 调用逐次确认；不启用 Codex 禁用的工具，也不授予 Bash 命令执行权限。").size(11.).color(MUTED));
+        ui.label(RichText::new("默认确认模式：Codex 沙箱及审批通过 App 展示；Todo / Note / Project 写入仍需确认。Full Access 权限比旧版更广，请按需开启。").size(11.).color(MUTED));
         ui.label("系统提示语");
         egui::ScrollArea::vertical()
             .id_salt("system-prompt-scroll")
@@ -206,10 +216,7 @@ impl ChatPanel {
                 .size(11.)
                 .color(MUTED),
         );
-        ui.label(RichText::new("密钥仅存本机（Windows DPAPI）。发送时仅连接所配置的模型服务，工具读取的数据会随请求发送。").size(12.).color(MUTED));
-        if draft.base_url.trim().starts_with("http://") {
-            ui.label(RichText::new("HTTP 未加密，请仅用于可信本地／内网服务。").color(RED));
-        }
+        ui.label(RichText::new("模型服务、登录、MCP 和 Skill 由本机 Codex 配置管理；App 不读取/保存 API Key。旧模型配置原文件保留。过期记录仅清理 App 会话索引，不删除本机 Codex 其他会话。").size(12.).color(MUTED));
         if let Some(e) = &self.settings_error {
             ui.label(RichText::new(e).color(RED));
         }
@@ -220,7 +227,7 @@ impl ChatPanel {
             save = ui.add(action_button("保存设置")).clicked();
         });
         if save {
-            match draft.save(&self.dir.join("ai-settings.json")) {
+            match draft.save(&self.dir.join(SETTINGS_FILE)) {
                 Ok(()) => {
                     self.settings = draft.clone();
                     self.setting_draft = None;
@@ -326,7 +333,6 @@ mod toolbar_tests {
     fn diagnostics_toolbar_click_copies_only_redacted_log() {
         let dir = tempfile::tempdir().unwrap();
         let mut panel = ChatPanel::load(dir.path().to_path_buf());
-        panel.settings.api_key = "private-key-fixture".into();
         crate::diagnostics::record_error(
             dir.path(),
             "模型请求",
